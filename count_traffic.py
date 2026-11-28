@@ -1,5 +1,6 @@
 import argparse
 from datetime import datetime
+import json
 import os
 import re
 import time
@@ -20,6 +21,57 @@ os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
 def mask_url(url: str) -> str:
     """Mask password in RTSP URL for safe terminal logging."""
     return re.sub(r":([^@]+)@", ":****@", url)
+
+
+def suppress_nested_boxes(detections: sv.Detections, iomin_threshold: float = 0.65) -> sv.Detections:
+    """
+    Suppress secondary duplicate/nested bounding boxes (e.g. motorcycle body inside rider+motorcycle).
+    If a smaller box is largely contained inside a larger box (IoMin > threshold),
+    and has lower confidence, discard the smaller duplicate box.
+    """
+    if detections is None or len(detections) <= 1:
+        return detections
+
+    boxes = detections.xyxy
+    confs = detections.confidence if detections.confidence is not None else np.ones(len(boxes))
+    n = len(boxes)
+    keep = np.ones(n, dtype=bool)
+
+    # Sort indices by confidence descending
+    order = np.argsort(confs)[::-1]
+
+    for i in range(n):
+        idx_a = order[i]
+        if not keep[idx_a]:
+            continue
+        box_a = boxes[idx_a]
+        area_a = (box_a[2] - box_a[0]) * (box_a[3] - box_a[1])
+
+        for j in range(i + 1, n):
+            idx_b = order[j]
+            if not keep[idx_b]:
+                continue
+            box_b = boxes[idx_b]
+            area_b = (box_b[2] - box_b[0]) * (box_b[3] - box_b[1])
+
+            # Intersection
+            ix1 = max(box_a[0], box_b[0])
+            iy1 = max(box_a[1], box_b[1])
+            ix2 = min(box_a[2], box_b[2])
+            iy2 = min(box_a[3], box_b[3])
+
+            iw = max(0.0, ix2 - ix1)
+            ih = max(0.0, iy2 - iy1)
+            inter = iw * ih
+
+            if inter > 0:
+                min_area = min(area_a, area_b)
+                iomin = inter / min_area if min_area > 0 else 0.0
+                if iomin >= iomin_threshold:
+                    # Suppress the lower-confidence nested duplicate box (idx_b)
+                    keep[idx_b] = False
+
+    return detections[keep]
 
 
 def write_debug_log(log_path: Path | None, text: str, console: bool = True):
@@ -306,6 +358,7 @@ def main():
 
     # Track crossing events history (frame index, ID, class, direction)
     crossing_events = []
+    counted_track_ids = set()
 
     # Initialize custom ByteTrack config path
     custom_tracker_cfg = config.BASE_DIR / "bytetrack.yaml"
@@ -371,6 +424,9 @@ def main():
             # Convert detections to Supervision format
             detections = sv.Detections.from_ultralytics(results)
 
+            # Suppress nested / duplicate sub-part boxes (e.g. motorcycle body inside rider+motorcycle)
+            detections = suppress_nested_boxes(detections, iomin_threshold=0.65)
+
             # Smooth class prediction across track lifetime (Majority Voting)
             if detections.tracker_id is not None and len(detections) > 0:
                 smoothed_class_ids = []
@@ -381,15 +437,6 @@ def main():
                     majority_cid = max(hist, key=hist.get)
                     smoothed_class_ids.append(majority_cid)
                 detections.class_id = np.array(smoothed_class_ids, dtype=int)
-
-            # Active Learning: Detect potential errors (track loss, low confidence)
-            if candidate_detector is not None:
-                candidate_detector.process_frame(
-                    frame=clean_frame,
-                    frame_idx=frame_idx,
-                    detections=detections,
-                    model_names=model.names,
-                )
 
             # Process vehicle tracking and line counting
             if detections.tracker_id is not None and len(detections) > 0:
@@ -403,6 +450,7 @@ def main():
                     if is_in or is_out:
                         direction = "IN" if is_in else "OUT"
                         tid = int(detections.tracker_id[i])
+                        counted_track_ids.add(tid)
                         cid = int(detections.class_id[i]) if detections.class_id is not None else -1
                         cname = model.names.get(cid, str(cid))
                         conf = float(detections.confidence[i]) if detections.confidence is not None else 0.0
@@ -450,6 +498,17 @@ def main():
                 annotated_frame = label_annotator.annotate(scene=annotated_frame, detections=detections, labels=labels)
             else:
                 annotated_frame = frame.copy()
+
+            # Active Learning: Detect potential errors (track loss, low confidence, uncounted exit)
+            if candidate_detector is not None:
+                candidate_detector.process_frame(
+                    frame=clean_frame,
+                    frame_idx=frame_idx,
+                    detections=detections,
+                    model_names=model.names,
+                    counted_ids=counted_track_ids,
+                    line_y=line_y,
+                )
 
             # Draw counting line and IN/OUT counters
             line_annotator.annotate(frame=annotated_frame, line_counter=line_zone)

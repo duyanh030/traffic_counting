@@ -76,9 +76,19 @@ def diagnose_candidate_frame(
             "explanation": "This candidate does not contain last_known_bbox metadata.",
         }
 
-    # 1. Check natural frame exit
+    # 1. Check natural frame exit vs uncounted bottom exit
     margin = config.BORDER_MARGIN_PIXELS
     x1, y1, x2, y2 = last_bbox
+    if details.get("uncounted"):
+        return {
+            "verdict": "UNCOUNTED_EXIT",
+            "recommendation": "APPROVE",
+            "badge_color": "magenta",
+            "title": "Uncounted Frame Exit (Counting Line Miss)",
+            "explanation": f"The {target_class} traversed the frame and exited via the bottom border without triggering the counting line. Inspect counting line boundaries (in_limits) or straddle dead-zones.",
+            "detected_conf": last_conf,
+        }
+
     if x1 <= margin or y1 <= margin or x2 >= (orig_w - margin) or y2 >= (orig_h - margin):
         return {
             "verdict": "NATURAL_EXIT",

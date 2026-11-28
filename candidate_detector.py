@@ -92,6 +92,9 @@ class CandidateDetector:
         self.filtered_brightness_count = 0
         self.filtered_quota_reached = False
 
+        # Previous frame buffer for exit snapshot capture
+        self.prev_frame: Optional[np.ndarray] = None
+
     @staticmethod
     def compute_dhash(crop: np.ndarray, hash_size: int = 8) -> int:
         """
@@ -223,9 +226,16 @@ class CandidateDetector:
         preview = frame.copy()
         if highlight_bbox is not None:
             x1, y1, x2, y2 = map(int, highlight_bbox)
-            color = (0, 0, 255) if reason == "track_loss" else (0, 165, 255)
+            if reason == "track_loss":
+                color = (0, 0, 255)  # Red
+            elif reason == "uncounted_exit":
+                color = (255, 0, 255)  # Magenta / Fuchsia
+            else:
+                color = (0, 165, 255)  # Orange for low_confidence
+
             cv2.rectangle(preview, (x1, y1), (x2, y2), color, 3)
-            label = f"[{reason}] {details.get('class_name', '')} {details.get('confidence', 0):.2f}"
+            conf_val = details.get("confidence", details.get("last_confidence", 0.0))
+            label = f"[{reason}] {details.get('class_name', '')} {conf_val:.2f}"
             cv2.putText(
                 preview,
                 label,
@@ -285,11 +295,14 @@ class CandidateDetector:
         frame_idx: int,
         detections: Any,
         model_names: Dict[int, str],
+        counted_ids: Optional[set] = None,
+        line_y: Optional[int] = None,
     ):
         """
         Analyze current frame detections & tracker states with quality and duplicate filtering.
         """
         if self.total_candidates_saved >= self.max_candidates:
+            self.prev_frame = frame.copy()
             return
 
         current_tracked_ids = set()
@@ -306,19 +319,52 @@ class CandidateDetector:
 
                 # Update track history
                 if tracker_id not in self.active_tracks:
-                    self.active_tracks[tracker_id] = {
+                    tinfo = {
                         "first_frame": frame_idx,
                         "last_frame": frame_idx,
+                        "first_bbox": bbox.copy(),
+                        "last_bbox": bbox.copy(),
                         "frame_count": 1,
-                        "last_bbox": bbox,
                         "class_name": class_name,
                         "confidence": float(conf),
+                        "line_crossing_frame": None,
+                        "line_crossing_frame_idx": None,
+                        "line_crossing_bbox": None,
+                        "line_crossing_conf": None,
+                        "min_dist_to_line": float("inf"),
+                        "pre_exit_frame": None,
+                        "pre_exit_frame_idx": None,
+                        "pre_exit_bbox": None,
+                        "pre_exit_conf": None,
                     }
+                    self.active_tracks[tracker_id] = tinfo
                 else:
-                    self.active_tracks[tracker_id]["last_frame"] = frame_idx
-                    self.active_tracks[tracker_id]["frame_count"] += 1
-                    self.active_tracks[tracker_id]["last_bbox"] = bbox
-                    self.active_tracks[tracker_id]["confidence"] = float(conf)
+                    tinfo = self.active_tracks[tracker_id]
+                    tinfo["last_frame"] = frame_idx
+                    tinfo["frame_count"] += 1
+                    tinfo["last_bbox"] = bbox.copy()
+                    tinfo["confidence"] = float(conf)
+
+                # Track golden frames for uncounted_exit
+                h_frame = frame.shape[0]
+                y_center = (bbox[1] + bbox[3]) / 2.0
+
+                # Golden Frame 1: Closest to counting line (at line crossing)
+                if line_y is not None:
+                    dist_line = abs(y_center - line_y)
+                    if dist_line < tinfo.get("min_dist_to_line", float("inf")):
+                        tinfo["min_dist_to_line"] = dist_line
+                        tinfo["line_crossing_frame"] = frame.copy()
+                        tinfo["line_crossing_frame_idx"] = frame_idx
+                        tinfo["line_crossing_bbox"] = bbox.copy()
+                        tinfo["line_crossing_conf"] = float(conf)
+
+                # Golden Frame 2: Pre-exit (closest to camera, largest resolution, but before bottom border cut)
+                if bbox[3] <= (h_frame - max(self.border_margin + 20, 55)):
+                    tinfo["pre_exit_frame"] = frame.copy()
+                    tinfo["pre_exit_frame_idx"] = frame_idx
+                    tinfo["pre_exit_bbox"] = bbox.copy()
+                    tinfo["pre_exit_conf"] = float(conf)
 
                 # 1. CHECK LOW CONFIDENCE (Uncertainty Sampling)
                 if self.low_conf_min <= conf <= self.low_conf_max:
@@ -338,13 +384,123 @@ class CandidateDetector:
                             highlight_bbox=bbox,
                         )
 
-        # 2. CHECK TRACK LOSS (False Negative Detection with Persistence Verification)
-        # If a track disappears, put it in pending_track_losses first
+        # 2. CHECK DISAPPEARED TRACKS (Uncounted Bottom Exit or Track Loss)
+        height, width = frame.shape[:2]
         for tid, tinfo in self.active_tracks.items():
             if tid not in current_tracked_ids and tinfo["last_frame"] == frame_idx - 1:
                 frame_count = tinfo["frame_count"]
                 last_bbox = tinfo["last_bbox"]
-                if frame_count >= self.track_loss_min_frames and not self.is_near_border(last_bbox, frame.shape):
+                first_bbox = tinfo.get("first_bbox", last_bbox)
+
+                # A. CHECK UNCOUNTED BOTTOM EXIT
+                # Vehicle exited near bottom border (y2 >= height - margin) without ever being counted
+                is_near_bottom = last_bbox[3] >= (height - max(self.border_margin, 45))
+                moved_downward = (last_bbox[3] - first_bbox[3]) > 10
+                is_uncounted = (counted_ids is not None and int(tid) not in counted_ids)
+                # Ensure vehicle actually entered/spawned before the counting line (not created below line)
+                spawned_above_line = (line_y is None or first_bbox[1] < line_y)
+
+                # Check if this track is a duplicate phantom overlapping with ANY counted track
+                is_duplicate_of_counted = False
+                if counted_ids:
+                    for other_tid, other_tinfo in self.active_tracks.items():
+                        if other_tid != tid and int(other_tid) in counted_ids:
+                            ob = other_tinfo["last_bbox"]
+                            ix1 = max(last_bbox[0], ob[0])
+                            iy1 = max(last_bbox[1], ob[1])
+                            ix2 = min(last_bbox[2], ob[2])
+                            iy2 = min(last_bbox[3], ob[3])
+                            iw = max(0.0, ix2 - ix1)
+                            ih = max(0.0, iy2 - iy1)
+                            inter = iw * ih
+                            if inter > 0:
+                                area_a = (last_bbox[2] - last_bbox[0]) * (last_bbox[3] - last_bbox[1])
+                                area_b = (ob[2] - ob[0]) * (ob[3] - ob[1])
+                                min_area = min(area_a, area_b)
+                                if min_area > 0 and (inter / min_area) >= 0.40:
+                                    is_duplicate_of_counted = True
+                                    break
+
+                if (
+                    is_uncounted
+                    and is_near_bottom
+                    and moved_downward
+                    and spawned_above_line
+                    and not is_duplicate_of_counted
+                    and frame_count >= self.track_loss_min_frames
+                ):
+                    cooldown_key = f"uncounted_exit_id_{tid}"
+                    if self.should_capture_object(cooldown_key, tinfo["last_frame"]):
+                        # 1. Snapshot Time 1: Line Crossing Frame (at counting line, 100% unclipped)
+                        if tinfo.get("line_crossing_frame") is not None:
+                            details_line = {
+                                "tracker_id": int(tid),
+                                "class_name": tinfo["class_name"],
+                                "tracked_duration_frames": frame_count,
+                                "first_bbox": [float(c) for c in first_bbox],
+                                "last_known_bbox": [float(c) for c in tinfo["line_crossing_bbox"]],
+                                "last_confidence": tinfo["line_crossing_conf"],
+                                "stage": "line_crossing",
+                                "exit_edge": "bottom",
+                                "uncounted": True,
+                            }
+                            self.save_candidate(
+                                frame=tinfo["line_crossing_frame"],
+                                frame_idx=tinfo["line_crossing_frame_idx"],
+                                reason="uncounted_exit",
+                                details=details_line,
+                                highlight_bbox=tinfo["line_crossing_bbox"],
+                            )
+
+                        # 2. Snapshot Time 2: Pre-Exit Frame (largest resolution before touching bottom)
+                        pre_frame = tinfo.get("pre_exit_frame")
+                        pre_idx = tinfo.get("pre_exit_frame_idx")
+                        pre_bbox = tinfo.get("pre_exit_bbox")
+                        pre_conf = tinfo.get("pre_exit_conf")
+
+                        if pre_frame is not None and pre_idx != tinfo.get("line_crossing_frame_idx"):
+                            details_pre = {
+                                "tracker_id": int(tid),
+                                "class_name": tinfo["class_name"],
+                                "tracked_duration_frames": frame_count,
+                                "first_bbox": [float(c) for c in first_bbox],
+                                "last_known_bbox": [float(c) for c in pre_bbox],
+                                "last_confidence": pre_conf,
+                                "stage": "pre_exit",
+                                "exit_edge": "bottom",
+                                "uncounted": True,
+                            }
+                            self.save_candidate(
+                                frame=pre_frame,
+                                frame_idx=pre_idx,
+                                reason="uncounted_exit",
+                                details=details_pre,
+                                highlight_bbox=pre_bbox,
+                            )
+                        elif tinfo.get("line_crossing_frame") is None:
+                            # Fallback if neither pre-exit nor line snapshot captured
+                            capture_frame = self.prev_frame if self.prev_frame is not None else frame
+                            details_fallback = {
+                                "tracker_id": int(tid),
+                                "class_name": tinfo["class_name"],
+                                "tracked_duration_frames": frame_count,
+                                "first_bbox": [float(c) for c in first_bbox],
+                                "last_known_bbox": [float(c) for c in last_bbox],
+                                "last_confidence": tinfo["confidence"],
+                                "stage": "exit_fallback",
+                                "exit_edge": "bottom",
+                                "uncounted": True,
+                            }
+                            self.save_candidate(
+                                frame=capture_frame,
+                                frame_idx=tinfo["last_frame"],
+                                reason="uncounted_exit",
+                                details=details_fallback,
+                                highlight_bbox=last_bbox,
+                            )
+
+                # B. CHECK TRACK LOSS (False Negative Detection with Persistence Verification)
+                elif frame_count >= self.track_loss_min_frames and not self.is_near_border(last_bbox, frame.shape):
                     if tid not in self.pending_track_losses:
                         details = {
                             "tracker_id": int(tid),
@@ -391,6 +547,9 @@ class CandidateDetector:
             del self.active_tracks[tid]
             if tid in self.pending_track_losses:
                 del self.pending_track_losses[tid]
+
+        # Keep clean copy of frame for exit snapshot
+        self.prev_frame = frame.copy()
 
     def save_run_report(
         self,
@@ -503,3 +662,118 @@ class CandidateDetector:
             ])
 
         return report_data
+
+
+def extract_manual_frame_candidate(
+    video_source: str,
+    frame_idx: int,
+    run_dir: Path,
+    reason: str = "manual_capture",
+    note: str = "",
+    semantic_version: str = "v1.0.0",
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """
+    Extract a user-selected frame index directly from a video file,
+    perform optional inference for visual preview, and save it as an approved candidate.
+    """
+    video_path = Path(video_source)
+    if not video_path.is_file():
+        return False, f"Video file not found: {video_source}", None
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return False, f"Failed to open video file: {video_source}", None
+
+    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+    ret, frame = cap.read()
+    cap.release()
+
+    if not ret or frame is None:
+        return False, f"Unable to read Frame #{frame_idx} from video source.", None
+
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    candidate_id = f"cand_{timestamp}_f{frame_idx:06d}_{reason}"
+
+    img_dir = run_dir / "images"
+    preview_dir = run_dir / "previews"
+    meta_dir = run_dir / "metadata"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    meta_dir.mkdir(parents=True, exist_ok=True)
+
+    img_path = img_dir / f"{candidate_id}.jpg"
+    preview_path = preview_dir / f"{candidate_id}.jpg"
+    meta_path = meta_dir / f"{candidate_id}.json"
+
+    # Save clean original frame for CVAT
+    cv2.imwrite(str(img_path), frame)
+
+    # Optional YOLO inference to draw preview boxes
+    preview = frame.copy()
+    detected_objects = []
+    primary_class = "vehicle"
+    best_conf = 0.0
+    best_box = None
+
+    try:
+        from ultralytics import YOLO
+        model = YOLO(config.MODEL_NAME)
+        res = model(frame, conf=0.25, verbose=False)[0]
+        if res.boxes is not None and len(res.boxes) > 0:
+            for b in res.boxes:
+                cid = int(b.cls[0])
+                cname = model.names.get(cid, "vehicle")
+                c_conf = float(b.conf[0])
+                xyxy = [int(v) for v in b.xyxy[0]]
+                detected_objects.append({
+                    "class_name": cname,
+                    "confidence": c_conf,
+                    "bbox": xyxy,
+                })
+                cv2.rectangle(preview, (xyxy[0], xyxy[1]), (xyxy[2], xyxy[3]), (0, 255, 255), 2)
+                cv2.putText(
+                    preview,
+                    f"{cname} {c_conf:.2f}",
+                    (xyxy[0], max(20, xyxy[1] - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 255),
+                    2,
+                )
+                if c_conf > best_conf:
+                    best_conf = c_conf
+                    best_box = xyxy
+                    primary_class = cname
+    except Exception:
+        pass
+
+    banner = f"[{semantic_version}] MANUAL CAPTURE (Frame #{frame_idx})"
+    cv2.putText(preview, banner, (20, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2, cv2.LINE_AA)
+    cv2.imwrite(str(preview_path), preview)
+
+    metadata = {
+        "candidate_id": candidate_id,
+        "frame_idx": frame_idx,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "model_version": semantic_version,
+        "model_artifact": Path(config.MODEL_NAME).name,
+        "model_weights": config.MODEL_NAME,
+        "reason": reason,
+        "details": {
+            "tracker_id": -1,
+            "class_name": primary_class,
+            "confidence": best_conf,
+            "bbox": best_box,
+            "note": note,
+            "detected_objects": detected_objects,
+        },
+        "image_file": f"images/{candidate_id}.jpg",
+        "preview_file": f"previews/{candidate_id}.jpg",
+        "reviewed": True,
+        "status": "approved",
+    }
+
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2)
+
+    return True, f"✅ Đã trích xuất thành công Frame #{frame_idx} làm Candidate (`{candidate_id}`) và tự động Approved!", metadata

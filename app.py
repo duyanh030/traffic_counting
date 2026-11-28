@@ -8,6 +8,7 @@ import config
 from ultralytics import YOLO
 from view_heatmap import generate_heatmap_for_image
 from track_loss_diagnoser import diagnose_candidate_frame
+from candidate_detector import extract_manual_frame_candidate
 from model_deployer import (
     get_active_model_info,
     list_staged_models,
@@ -42,8 +43,14 @@ def get_cached_yolo(model_name: str = "yolov8n.pt"):
     return YOLO(model_name)
 
 
-def load_runs_data():
-    """Discover all model versions and execution runs (including legacy root runs)."""
+def load_runs_data(only_completed: bool = True, min_frames: int = 1000):
+    """Discover all model versions and execution runs.
+    
+    By default, strictly filters for FULL and COMPLETE runs:
+    - Must have a valid run_report.json
+    - Must have recorded end_time (completed cleanly, did not abort/crash)
+    - Must have processed a full video workload (>= min_frames)
+    """
     base_dir = config.CANDIDATES_DIR
     runs_tree = {}
 
@@ -60,7 +67,8 @@ def load_runs_data():
                 "report": {
                     "source_name": "Previous Video Run",
                     "start_time": "Initial Session",
-                    "counting_summary": {"vehicles_in": 0, "vehicles_out": 419},
+                    "end_time": "Completed",
+                    "counting_summary": {"vehicles_in": 0, "vehicles_out": 419, "total_vehicles_counted": 419},
                     "total_frames_processed": 14640,
                 },
             }
@@ -77,13 +85,27 @@ def load_runs_data():
             for run_dir in sorted(model_dir.iterdir(), reverse=True):
                 if run_dir.is_dir() and run_dir.name.startswith("run_"):
                     report_path = run_dir / "run_report.json"
-                    report = {}
-                    if report_path.is_file():
+                    if not report_path.is_file():
+                        if only_completed:
+                            continue
+                        report = {}
+                    else:
                         try:
                             with open(report_path, "r", encoding="utf-8") as f:
                                 report = json.load(f)
                         except Exception:
-                            pass
+                            if only_completed:
+                                continue
+                            report = {}
+
+                    # Strict FULL & COMPLETE verification
+                    if only_completed:
+                        has_end_time = bool(report.get("end_time"))
+                        frames = report.get("total_frames_processed", 0)
+                        # Must have completed end_time and full video length
+                        if not has_end_time or frames < min_frames:
+                            continue
+
                     runs.append({"path": run_dir, "name": run_dir.name, "report": report})
             if runs:
                 runs_tree[model_dir.name] = runs
@@ -153,17 +175,24 @@ def main():
     st.title("🚗 Traffic Counting — Active Learning Review Studio")
     st.caption("Review suspicious candidates (track-loss & low-confidence) and push directly to CVAT.")
 
-    runs_tree = load_runs_data()
+    # --- SIDEBAR: RUN SELECTION ---
+    st.sidebar.header("📁 Session Selector")
+
+    only_full_runs = st.sidebar.checkbox(
+        "Chỉ hiện phiên chạy FULL & COMPLETE",
+        value=True,
+        help="Lọc bỏ các phiên chạy bị hủy ngang (không có run_report.json) hoặc các phiên test vài frame. Chỉ hiển thị các phiên chạy hoàn tất.",
+    )
+
+    runs_tree = load_runs_data(only_completed=only_full_runs)
 
     if not runs_tree:
         st.warning(
-            f"No candidate runs found in `{config.CANDIDATES_DIR}`. "
-            "Please run `python count_traffic.py --source <video_path>` first to generate candidates!"
+            f"No completed candidate runs found in `{config.CANDIDATES_DIR}`. "
+            "Please uncheck 'Chỉ hiện phiên chạy FULL & COMPLETE' to view partial runs, or run `python count_traffic.py --source <video_path>`!"
         )
         return
 
-    # --- SIDEBAR: RUN SELECTION ---
-    st.sidebar.header("📁 Session Selector")
     active_model_info = get_active_model_info()
     current_active_ver = active_model_info.get("active_version", "v1.0.0")
     current_artifact_name = Path(active_model_info.get("model_path", "yolov8n.pt")).name
@@ -183,7 +212,22 @@ def main():
 
     available_runs = runs_tree[selected_model]
     run_options = {run["name"]: run for run in available_runs}
-    selected_run_name = st.sidebar.selectbox("Select Execution Run", list(run_options.keys()))
+
+    def format_run_label(run_name: str) -> str:
+        rep = run_options.get(run_name, {}).get("report", {})
+        if rep:
+            frames = rep.get("total_frames_processed", 0)
+            cnt = rep.get("counting_summary", {})
+            out_c = cnt.get("vehicles_out", 0)
+            in_c = cnt.get("vehicles_in", 0)
+            return f"{run_name} ({frames:,} frames | {out_c} OUT, {in_c} IN)"
+        return run_name
+
+    selected_run_name = st.sidebar.selectbox(
+        "Select Execution Run",
+        list(run_options.keys()),
+        format_func=format_run_label,
+    )
     selected_run = run_options[selected_run_name]
     run_dir = selected_run["path"]
     report = selected_run.get("report", {})
@@ -246,9 +290,12 @@ def main():
         )
 
     with f_col2:
+        candidate_reasons = sorted(list({c.get("reason", "") for c in candidates if c.get("reason")}))
+        standard_reasons = ["track_loss", "low_confidence", "uncounted_exit"]
+        all_reasons = ["All"] + list(dict.fromkeys(standard_reasons + candidate_reasons))
         reason_filter = st.selectbox(
             "Filter by Reason",
-            ["All", "track_loss", "low_confidence"],
+            all_reasons,
         )
 
     with f_col3:
@@ -275,6 +322,47 @@ def main():
         if b_col2.button("❌ Reject All Filtered", width="stretch"):
             batch_update_status(filtered, "rejected")
             st.rerun()
+
+    # --- MANUAL FRAME SNATCHER (USER-SELECTED FRAME INJECTION FOR CVAT) ---
+    with st.expander("📸 Trích xuất Frame thủ công để Label (Manual Frame Snatcher)", expanded=False):
+        st.write("Nhập số Frame cụ thể (từ quá trình Debug hoặc xem video) để trích xuất ảnh nguyên gốc đưa thẳng vào danh sách Candidate để gán nhãn CVAT.")
+        snatch_col1, snatch_col2, snatch_col3 = st.columns([3, 2, 2])
+        with snatch_col1:
+            default_vid = report.get("source_path", "sample_video/Thailan.mp4")
+            if str(default_vid).startswith("rtsp://"):
+                default_vid = "sample_video/Thailan.mp4"
+            in_vid = st.text_input("Đường dẫn video MP4:", value=str(default_vid), key="snatch_vid")
+        with snatch_col2:
+            in_frame = st.number_input(
+                "Số thứ tự Frame (Frame Index):",
+                min_value=0,
+                max_value=int(report.get("total_frames_processed", 200000) or 200000),
+                value=135,
+                step=1,
+                key="snatch_frame",
+            )
+        with snatch_col3:
+            in_reason = st.selectbox(
+                "Phân loại / Lý do:",
+                ["manual_capture", "uncounted_exit", "track_loss", "low_confidence"],
+                index=0,
+                key="snatch_reason",
+            )
+        in_note = st.text_input("Ghi chú bổ sung (tùy chọn):", value="Trích xuất thủ công từ quá trình debug", key="snatch_note")
+        if st.button("📸 Trích xuất Frame này làm Candidate", type="primary", width="stretch", key="snatch_btn"):
+            ok, msg, _ = extract_manual_frame_candidate(
+                video_source=in_vid,
+                frame_idx=int(in_frame),
+                run_dir=run_dir,
+                reason=in_reason,
+                note=in_note,
+                semantic_version=run_sem_ver,
+            )
+            if ok:
+                st.success(msg)
+                st.rerun()
+            else:
+                st.error(msg)
 
     # --- MAIN CONTENT TABS ---
     tab_gallery, tab_inspector, tab_cvat, tab_deploy, tab_summary = st.tabs(
