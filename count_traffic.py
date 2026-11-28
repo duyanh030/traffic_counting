@@ -196,6 +196,19 @@ def parse_arguments():
         action="store_true",
         help="Enable interactive Step-by-Step debug mode (Space: Pause/Resume, D: Step 1 frame, with terminal inspector)",
     )
+    parser.add_argument(
+        "--start-frame",
+        type=int,
+        default=0,
+        help="Frame index to start processing video from (default: 0)",
+    )
+    parser.add_argument(
+        "--pause-on-count",
+        type=str,
+        choices=["none", "in", "out", "all"],
+        default="none",
+        help="Automatically pause playback when a vehicle is counted (useful for inspecting unexpected counts, default: none)",
+    )
     return parser.parse_args()
 
 
@@ -269,7 +282,7 @@ def main():
     line_y = int(height * line_pos)
     print(f"Counting line position: y={line_y} ({line_pos * 100:.1f}% frame height)")
     line_zone = sv.LineZone(
-        start=sv.Point(0, line_y),
+        start=sv.Point(100, line_y),
         end=sv.Point(width , line_y)
     )
 
@@ -279,10 +292,20 @@ def main():
     line_annotator = sv.LineZoneAnnotator(thickness=3, text_thickness=2, text_scale=0.8)
 
     print(">>> System is running! Press 'q' on the video window to stop.")
-    frame_idx = 0
+    # Rewind or seek to requested start frame
+    start_frame = max(0, args.start_frame)
+    if start_frame > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        frame_idx = start_frame
+        print(f"🎬 Video stream seeking directly to Frame #{start_frame} / {total_video_frames or 'Live'}...")
+    else:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        frame_idx = 0
 
-    # Rewind to frame 0
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    frames_processed = 0
+
+    # Track crossing events history (frame index, ID, class, direction)
+    crossing_events = []
 
     # Initialize custom ByteTrack config path
     custom_tracker_cfg = config.BASE_DIR / "bytetrack.yaml"
@@ -327,7 +350,8 @@ def main():
                     continue
 
             frame_idx += 1
-            if args.max_frames > 0 and frame_idx > args.max_frames:
+            frames_processed += 1
+            if args.max_frames > 0 and frames_processed > args.max_frames:
                 print(f"\n⏱️ Reached max frames limit ({args.max_frames}). Stopping test run.")
                 break
             clean_frame = frame.copy()
@@ -370,7 +394,49 @@ def main():
             # Process vehicle tracking and line counting
             if detections.tracker_id is not None and len(detections) > 0:
                 # 1. Trigger counting line
-                line_zone.trigger(detections)
+                crossed_in, crossed_out = line_zone.trigger(detections)
+
+                # Log and track crossing events
+                for i in range(len(detections)):
+                    is_in = bool(crossed_in[i])
+                    is_out = bool(crossed_out[i])
+                    if is_in or is_out:
+                        direction = "IN" if is_in else "OUT"
+                        tid = int(detections.tracker_id[i])
+                        cid = int(detections.class_id[i]) if detections.class_id is not None else -1
+                        cname = model.names.get(cid, str(cid))
+                        conf = float(detections.confidence[i]) if detections.confidence is not None else 0.0
+                        bbox = [round(float(v), 1) for v in detections.xyxy[i]]
+
+                        event_record = {
+                            "frame_idx": frame_idx,
+                            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                            "direction": direction,
+                            "tracker_id": tid,
+                            "class_id": cid,
+                            "class_name": cname,
+                            "confidence": conf,
+                            "bbox": bbox,
+                            "total_in": line_zone.in_count,
+                            "total_out": line_zone.out_count,
+                        }
+                        crossing_events.append(event_record)
+
+                        event_msg = (
+                            f"🔔 [COUNT {direction} +1] Frame #{frame_idx} | "
+                            f"Track #{tid} ({cname}, conf={conf:.2f}) | "
+                            f"Total IN: {line_zone.in_count} | Total OUT: {line_zone.out_count}"
+                        )
+                        print(event_msg)
+                        if args.debug and debug_log_file:
+                            write_debug_log(debug_log_file, event_msg, console=False)
+
+                        if args.pause_on_count == "all" or (args.pause_on_count == "in" and is_in) or (args.pause_on_count == "out" and is_out):
+                            is_paused = True
+                            pause_msg = f"⏸️ Automatically PAUSED at Frame #{frame_idx} due to COUNT {direction} event (Track #{tid})."
+                            print(pause_msg)
+                            if args.debug and debug_log_file:
+                                write_debug_log(debug_log_file, pause_msg, console=False)
 
                 # 2. Format labels with tracking IDs and class names
                 labels = [
@@ -390,55 +456,64 @@ def main():
 
             # Display window (unless running in headless mode)
             if not args.no_view:
-                if args.debug:
-                    status_lbl = f"[DEBUG PAUSED] Frame #{frame_idx}" if is_paused else f"[DEBUG ACTIVE] Frame #{frame_idx}"
-                    lbl_color = (0, 0, 255) if is_paused else (0, 255, 0)
-                    cv2.putText(
-                        annotated_frame,
-                        f"{status_lbl} | Space: Pause/Resume | D: Next Frame | Q: Quit",
-                        (30, 40),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.7,
-                        lbl_color,
-                        2,
-                    )
+                # Draw high-contrast HUD overlay for frame counter
+                hud_text = f"Frame: #{frame_idx}" + (f" / {total_video_frames}" if total_video_frames else "")
+                if is_paused:
+                    hud_text = f"⏸️ [PAUSED] {hud_text} | Space: Play | D: Step | Q: Quit"
+                    hud_bg = (0, 0, 180)  # Dark Red
+                    hud_fg = (0, 255, 255)  # Bright Yellow
+                else:
+                    hud_text = f"{hud_text} | Space: Pause | Q: Quit"
+                    hud_bg = (30, 30, 30)  # Dark Charcoal
+                    hud_fg = (255, 255, 255)  # Crisp White
+
+                (tw, th), baseline = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
+                cv2.rectangle(annotated_frame, (15, 12), (25 + tw, 22 + th + baseline), hud_bg, -1)
+                cv2.rectangle(annotated_frame, (15, 12), (25 + tw, 22 + th + baseline), (200, 200, 200), 1)
+                cv2.putText(
+                    annotated_frame,
+                    hud_text,
+                    (20, 18 + th),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.65,
+                    hud_fg,
+                    2,
+                    cv2.LINE_AA,
+                )
 
                 cv2.imshow("Traffic Counting & Active Learning", annotated_frame)
 
-                if args.debug:
-                    if is_paused:
+                # Interactive playback controls (Space: Pause/Resume, D: Next Frame, Q: Quit)
+                if is_paused:
+                    if args.debug:
                         print_debug_frame_info(frame_idx, detections, model, line_y, line_zone=line_zone, debug_log_path=debug_log_file)
-                        user_quit = False
-                        while is_paused:
-                            k = cv2.waitKey(0) & 0xFF
-                            if k == ord(" "):
-                                is_paused = False
-                                write_debug_log(debug_log_file, f"▶️ User RESUMED video playback from Frame #{frame_idx}.", console=True)
-                                break
-                            elif k in (ord("d"), ord("D")):
-                                write_debug_log(debug_log_file, f"⏩ User STEPPED 1 frame to Frame #{frame_idx + 1}.", console=True)
-                                # Advance exactly 1 frame; keep is_paused = True for next frame
-                                break
-                            elif k in (ord("q"), ord("Q")):
-                                user_quit = True
-                                write_debug_log(debug_log_file, f"⏹️ User STOPPED playback at Frame #{frame_idx}.", console=True)
-                                break
-                        if user_quit:
-                            break
-                    else:
-                        k = cv2.waitKey(1) & 0xFF
+                    user_quit = False
+                    while is_paused:
+                        k = cv2.waitKey(0) & 0xFF
                         if k == ord(" "):
-                            is_paused = True
-                            write_debug_log(debug_log_file, f"\n⏸️ User PAUSED video at Frame #{frame_idx}.", console=True)
-                        elif k in (ord("d"), ord("D")):
-                            is_paused = True
-                            write_debug_log(debug_log_file, f"\n⏸️ User STEPPED into Frame #{frame_idx}.", console=True)
-                        elif k in (ord("q"), ord("Q")):
-                            write_debug_log(debug_log_file, f"\n⏹️ User STOPPED playback at Frame #{frame_idx}.", console=True)
+                            is_paused = False
+                            write_debug_log(debug_log_file, f"▶️ User RESUMED video playback from Frame #{frame_idx}.", console=True)
                             break
+                        elif k in (ord("d"), ord("D")):
+                            write_debug_log(debug_log_file, f"⏩ User STEPPED 1 frame to Frame #{frame_idx + 1}.", console=True)
+                            # Advance exactly 1 frame; keep is_paused = True for next frame
+                            break
+                        elif k in (ord("q"), ord("Q")):
+                            user_quit = True
+                            write_debug_log(debug_log_file, f"⏹️ User STOPPED playback at Frame #{frame_idx}.", console=True)
+                            break
+                    if user_quit:
+                        break
                 else:
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
-                        print("\n⏹️ Stopped by user.")
+                    k = cv2.waitKey(1) & 0xFF
+                    if k == ord(" "):
+                        is_paused = True
+                        write_debug_log(debug_log_file, f"\n⏸️ User PAUSED video at Frame #{frame_idx}.", console=True)
+                    elif k in (ord("d"), ord("D")):
+                        is_paused = True
+                        write_debug_log(debug_log_file, f"\n⏸️ User STEPPED into Frame #{frame_idx}.", console=True)
+                    elif k in (ord("q"), ord("Q")):
+                        write_debug_log(debug_log_file, f"\n⏹️ User STOPPED playback at Frame #{frame_idx}.", console=True)
                         break
     finally:
         cap.release()
@@ -448,7 +523,7 @@ def main():
     end_time = time.time()
     end_time_str = time.strftime("%Y-%m-%d %H:%M:%S")
     duration_seconds = end_time - start_time
-    avg_fps = round(frame_idx / duration_seconds, 2) if duration_seconds > 0 else 0
+    avg_fps = round(frames_processed / duration_seconds, 2) if duration_seconds > 0 else 0
 
     if args.debug and debug_log_file is not None:
         end_banner = (
@@ -468,6 +543,17 @@ def main():
     saved_report = None
     active_info = get_active_model_info()
     semantic_ver = active_info.get("active_version", "v1.0.0")
+
+    # Save crossing events log
+    crossing_events_file = None
+    if crossing_events:
+        config.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        crossing_events_file = config.REPORTS_DIR / f"crossings_{source_name}_{start_timestamp}.json"
+        try:
+            with open(crossing_events_file, "w", encoding="utf-8") as f:
+                json.dump(crossing_events, f, indent=2)
+        except Exception as e:
+            print(f"⚠️ Failed to save crossing events log: {e}")
 
     if candidate_detector is not None:
         saved_report = candidate_detector.save_run_report(
@@ -499,6 +585,10 @@ def main():
     print(f" • Vehicles Counted IN  : {line_zone.in_count}")
     print(f" • Vehicles Counted OUT : {line_zone.out_count}")
     print(f" • Total Vehicles       : {line_zone.in_count + line_zone.out_count}")
+    if crossing_events_file:
+        in_events = sum(1 for e in crossing_events if e["direction"] == "IN")
+        out_events = sum(1 for e in crossing_events if e["direction"] == "OUT")
+        print(f" • Crossing Events Log  : {crossing_events_file} (IN: {in_events}, OUT: {out_events})")
 
     if candidate_detector is not None:
         print("-" * 70)
