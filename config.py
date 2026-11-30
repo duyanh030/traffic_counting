@@ -82,8 +82,12 @@ else:
     MODEL_NAME = env_model
 
 CONFIDENCE_THRESHOLD = float(os.getenv("CONFIDENCE_THRESHOLD", "0.35"))
+IOU_THRESHOLD = float(os.getenv("IOU_THRESHOLD", "0.70"))
+IOMIN_THRESHOLD = float(os.getenv("IOMIN_THRESHOLD", "0.65"))
 IMAGE_SIZE = int(os.getenv("IMAGE_SIZE", "640"))
 COUNTING_LINE_POSITION = float(os.getenv("COUNTING_LINE_POSITION", "0.5"))
+TRIGGER_ANCHOR = os.getenv("TRIGGER_ANCHOR", "bottom_center")
+MIN_CROSSING_THRESHOLD = int(os.getenv("MIN_CROSSING_THRESHOLD", "2"))
 
 # Candidate Detector / Active Learning parameters
 CANDIDATES_DIR = BASE_DIR / "candidates"

@@ -23,11 +23,43 @@ def mask_url(url: str) -> str:
     return re.sub(r":([^@]+)@", ":****@", url)
 
 
-def suppress_nested_boxes(detections: sv.Detections, iomin_threshold: float = 0.65) -> sv.Detections:
+def box_iou_and_iomin(b1, b2):
+    """Calculate IoU and IoMin (Intersection over Minimum Box Area) between two boxes."""
+    ix1 = max(b1[0], b2[0])
+    iy1 = max(b1[1], b2[1])
+    ix2 = min(b1[2], b2[2])
+    iy2 = min(b1[3], b2[3])
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    area1 = (b1[2] - b1[0]) * (b1[3] - b1[1])
+    area2 = (b2[2] - b2[0]) * (b2[3] - b2[1])
+    union = area1 + area2 - inter
+    iou = inter / union if union > 0 else 0.0
+    min_area = min(area1, area2)
+    iomin = inter / min_area if min_area > 0 else 0.0
+    return iou, iomin, area1, area2
+
+
+def suppress_nested_boxes(
+    detections: sv.Detections,
+    iomin_threshold: float = 0.65,
+    frame_idx: int = None,
+    counted_track_ids: set = None,
+    debug_log_file: Path = None,
+) -> sv.Detections:
     """
-    Suppress secondary duplicate/nested bounding boxes (e.g. motorcycle body inside rider+motorcycle).
-    If a smaller box is largely contained inside a larger box (IoMin > threshold),
-    and has lower confidence, discard the smaller duplicate box.
+    Two-stage suppression to handle duplicate detections cleanly:
+    1. Detect and eliminate SPURIOUS MERGED COMBO BOXES:
+       If a large box C contains 2 or more distinct sub-boxes (A, B) that have low mutual overlap
+       (IoU < 0.30, e.g. two motorcycles driving close in single file), then C is an erroneous merged box.
+       Discard C and keep the distinct vehicles A and B intact!
+    2. Suppress duplicate sub-part boxes (e.g. motorcycle body inside rider+motorcycle at frame #612):
+       If only a single smaller box is heavily contained inside a larger box (IoMin >= threshold),
+       and has lower confidence, discard the smaller duplicate box.
+    3. ID Lock Inheritance:
+       If either the kept or suppressed box was already counted, the surviving box immediately
+       inherits the count lock to prevent duplicate counting on ID switches.
     """
     if detections is None or len(detections) <= 1:
         return detections
@@ -37,9 +69,55 @@ def suppress_nested_boxes(detections: sv.Detections, iomin_threshold: float = 0.
     n = len(boxes)
     keep = np.ones(n, dtype=bool)
 
-    # Sort indices by confidence descending
-    order = np.argsort(confs)[::-1]
+    # --- STAGE 1: Detect and remove spurious merged combo boxes ---
+    for c_idx in range(n):
+        b_c = boxes[c_idx]
+        contained_indices = []
+        for s_idx in range(n):
+            if s_idx == c_idx:
+                continue
+            b_s = boxes[s_idx]
+            _, iomin, a_c, a_s = box_iou_and_iomin(b_c, b_s)
+            # Must be strictly smaller than C and largely inside C
+            if a_s < 0.75 * a_c and iomin >= 0.60:
+                contained_indices.append(s_idx)
 
+        # If box C contains 2+ distinct non-overlapping sub-objects, C is a merged false box
+        if len(contained_indices) >= 2:
+            is_combo = False
+            for i in range(len(contained_indices)):
+                for j in range(i + 1, len(contained_indices)):
+                    idx_1 = contained_indices[i]
+                    idx_2 = contained_indices[j]
+                    sub_iou, _, _, _ = box_iou_and_iomin(boxes[idx_1], boxes[idx_2])
+                    if sub_iou < 0.30:
+                        is_combo = True
+                        break
+                if is_combo:
+                    break
+            if is_combo:
+                keep[c_idx] = False
+                # If combo box was already counted, pass lock down to sub-boxes
+                if counted_track_ids is not None and detections.tracker_id is not None:
+                    tid_c = int(detections.tracker_id[c_idx]) if detections.tracker_id[c_idx] is not None else None
+                    if tid_c is not None and tid_c in counted_track_ids:
+                        for s_idx in contained_indices:
+                            s_tid = int(detections.tracker_id[s_idx]) if detections.tracker_id[s_idx] is not None else None
+                            if s_tid is not None:
+                                counted_track_ids.add(s_tid)
+                if debug_log_file is not None:
+                    write_debug_log(
+                        debug_log_file,
+                        f"🧹 [DEBUG NESTED STAGE 1] Frame #{frame_idx if frame_idx is not None else '?'} | "
+                        f"Suppressed spurious merged combo box [conf={confs[c_idx]:.2f}] containing {len(contained_indices)} distinct sub-objects.",
+                        console=False,
+                    )
+
+    # --- STAGE 2: Suppress secondary duplicate sub-part boxes ---
+    # When a smaller box is largely contained inside a larger box (IoMin >= threshold),
+    # they represent the exact same physical vehicle. Always keep the larger complete box
+    # (vehicle + rider) and suppress the smaller partial/sub-part box (e.g. motorcycle body/wheel).
+    order = np.argsort(confs)[::-1]
     for i in range(n):
         idx_a = order[i]
         if not keep[idx_a]:
@@ -52,26 +130,145 @@ def suppress_nested_boxes(detections: sv.Detections, iomin_threshold: float = 0.
             if not keep[idx_b]:
                 continue
             box_b = boxes[idx_b]
-            area_b = (box_b[2] - box_b[0]) * (box_b[3] - box_b[1])
+            _, iomin, _, area_b = box_iou_and_iomin(box_a, box_b)
+            if iomin >= iomin_threshold:
+                # One box is nested inside the other.
+                # Suppress the smaller sub-part box, keep the larger complete box!
+                if area_a >= area_b:
+                    keep_idx, supp_idx = idx_a, idx_b
+                else:
+                    keep_idx, supp_idx = idx_b, idx_a
 
-            # Intersection
-            ix1 = max(box_a[0], box_b[0])
-            iy1 = max(box_a[1], box_b[1])
-            ix2 = min(box_a[2], box_b[2])
-            iy2 = min(box_a[3], box_b[3])
+                keep[supp_idx] = False
 
-            iw = max(0.0, ix2 - ix1)
-            ih = max(0.0, iy2 - iy1)
-            inter = iw * ih
+                # ID Lock Inheritance:
+                # If either the kept or suppressed box was already counted,
+                # the surviving box must inherit the counted lock immediately!
+                if counted_track_ids is not None and detections.tracker_id is not None:
+                    tid_keep = int(detections.tracker_id[keep_idx]) if detections.tracker_id[keep_idx] is not None else None
+                    tid_supp = int(detections.tracker_id[supp_idx]) if detections.tracker_id[supp_idx] is not None else None
+                    if tid_supp is not None and tid_supp in counted_track_ids and tid_keep is not None:
+                        if tid_keep not in counted_track_ids:
+                            counted_track_ids.add(tid_keep)
+                            if debug_log_file is not None:
+                                write_debug_log(
+                                    debug_log_file,
+                                    f"🔗 [DEBUG LOCK INHERITANCE] Frame #{frame_idx if frame_idx is not None else '?'} | "
+                                    f"Track #{tid_keep} inherited count lock from suppressed nested sub-box Track #{tid_supp}!",
+                                    console=True,
+                                )
+                    elif tid_keep is not None and tid_keep in counted_track_ids and tid_supp is not None:
+                        counted_track_ids.add(tid_supp)
 
-            if inter > 0:
-                min_area = min(area_a, area_b)
-                iomin = inter / min_area if min_area > 0 else 0.0
-                if iomin >= iomin_threshold:
-                    # Suppress the lower-confidence nested duplicate box (idx_b)
-                    keep[idx_b] = False
+                if debug_log_file is not None:
+                    write_debug_log(
+                        debug_log_file,
+                        f"🧹 [DEBUG NESTED STAGE 2] Frame #{frame_idx if frame_idx is not None else '?'} | "
+                        f"Suppressed smaller sub-box [conf={confs[supp_idx]:.2f}, area={min(area_a, area_b):.0f}] inside complete box [conf={confs[keep_idx]:.2f}, area={max(area_a, area_b):.0f}] (IoMin={iomin:.2f} >= {iomin_threshold:.2f})",
+                        console=False,
+                    )
+
+                if keep_idx == idx_b:
+                    # idx_a was suppressed, break out of inner loop
+                    break
 
     return detections[keep]
+
+
+def resolve_straddle_origins(
+    line_zone: sv.LineZone,
+    detections: sv.Detections,
+    line_y: int,
+    frame_idx: int = None,
+    debug_log_file: Path = None,
+):
+    """
+    Handle occluded vehicles that emerge while already straddling or crossing the counting line.
+    Since traffic moves downwards towards the camera, any newly tracked vehicle whose tail (top edge)
+    is still before or at the counting line (y1 <= line_y) physically originated from before the line.
+    We seed its origin side as LEFT (True) so that when it finishes crossing, LineZone will correctly
+    trigger a crossing count instead of skipping it as a dead-zone ghost.
+    """
+    if line_zone is None or detections is None or detections.tracker_id is None or len(detections) == 0:
+        return
+    for i, tid in enumerate(detections.tracker_id):
+        tid = int(tid)
+        if tid < 0:
+            continue
+        if tid not in line_zone._confirmed_crossing_side:
+            y1 = float(detections.xyxy[i][1])
+            # Tail is still before/at line -> physically originated from before line (Origin = LEFT / True)
+            if y1 <= line_y:
+                line_zone._confirmed_crossing_side[tid] = True
+                hist = line_zone.crossing_state_history[tid]
+                while len(hist) < line_zone.crossing_history_length - 1:
+                    hist.append(True)
+                if debug_log_file is not None:
+                    y2 = float(detections.xyxy[i][3])
+                    write_debug_log(
+                        debug_log_file,
+                        f"✨ [DEBUG STRADDLE ORIGIN] Frame #{frame_idx if frame_idx is not None else '?'} | "
+                        f"Track #{tid} emerged straddling line (tail y1={y1:.1f} <= line_y={line_y} <= head y2={y2:.1f}). "
+                        f"Pre-seeded origin side to LEFT (Before Line).",
+                        console=False,
+                    )
+
+
+def resolve_id_switch_inheritance(
+    detections: sv.Detections,
+    recent_counted_tracks: list,
+    counted_track_ids: set,
+    frame_idx: int,
+    line_y: int,
+    debug_log_file: Path = None,
+):
+    """
+    Prevent duplicate counts when ByteTrack fragments a track after crossing the line.
+    If a new track appears near or after the counting line (y2 >= line_y - 20)
+    and spatially overlaps with a recently counted vehicle (within last 35 frames),
+    it is recognized as an ID-switch continuation of that vehicle and inherits the count lock.
+    """
+    if detections is None or detections.tracker_id is None or len(detections) == 0:
+        return
+    if not recent_counted_tracks or counted_track_ids is None:
+        return
+
+    # Prune old records (> 35 frames old)
+    while recent_counted_tracks and (frame_idx - recent_counted_tracks[0]["frame"]) > 35:
+        recent_counted_tracks.pop(0)
+
+    for i, tid in enumerate(detections.tracker_id):
+        tid = int(tid)
+        if tid in counted_track_ids or tid < 0:
+            continue
+        box = detections.xyxy[i]
+        # Only inspect vehicles near or after counting line
+        if box[3] < line_y - 20:
+            continue
+
+        x_mid = (box[0] + box[2]) / 2.0
+        for rec in reversed(recent_counted_tracks):
+            if tid == rec["tid"]:
+                continue
+            rec_box = rec["bbox"]
+            rec_x_mid = (rec_box[0] + rec_box[2]) / 2.0
+
+            # Must be in similar lane horizontally
+            if abs(x_mid - rec_x_mid) > 60:
+                continue
+
+            iou, iomin, _, _ = box_iou_and_iomin(box, rec_box)
+            if iou >= 0.30 or iomin >= 0.45:
+                counted_track_ids.add(tid)
+                if debug_log_file is not None:
+                    write_debug_log(
+                        debug_log_file,
+                        f"🔗 [DEBUG SPATIAL RE-ID] Frame #{frame_idx} | Track #{tid} matched recently counted "
+                        f"Track #{rec['tid']} (IoMin={iomin:.2f}, IoU={iou:.2f}, Δframe={frame_idx - rec['frame']}). "
+                        f"Inherited count lock to prevent duplicate count!",
+                        console=True,
+                    )
+                break
 
 
 def write_debug_log(log_path: Path | None, text: str, console: bool = True):
@@ -89,7 +286,15 @@ def write_debug_log(log_path: Path | None, text: str, console: bool = True):
                 print(f"⚠️ Failed to write to debug log file: {e}")
 
 
-def print_debug_frame_info(frame_idx: int, detections, model, line_y: int, line_zone=None, debug_log_path: Path = None):
+def print_debug_frame_info(
+    frame_idx: int,
+    detections,
+    model,
+    line_y: int,
+    line_zone=None,
+    counted_ids: set = None,
+    debug_log_path: Path = None,
+):
     """Print exhaustive per-vehicle tracking, anchor, and LineZone crossing status to terminal and log file."""
     total_dets = len(detections) if (detections is not None and len(detections) > 0) else 0
     in_cnt = line_zone.in_count if line_zone else 0
@@ -189,6 +394,9 @@ def print_debug_frame_info(frame_idx: int, detections, model, line_y: int, line_
             buf.append("  └─ LineZone State :")
             buf.append(f"      • Confirmed Origin Side : {conf_side_str}")
             buf.append(f"      • Crossing History Queue: {history_list} (len={len(history_list)}/{line_zone.crossing_history_length if line_zone else '?'})")
+            is_counted = (tid_int in counted_ids) if counted_ids is not None else False
+            lock_str = "🔒 ALREADY COUNTED (Locked against duplicates)" if is_counted else "🟢 ELIGIBLE (Not counted yet)"
+            buf.append(f"      • Count Lock State      : {lock_str}")
             buf.append(f"      • Status Verdict        : {cross_status}\n")
     else:
         buf.append("  (No tracked vehicles detected in this frame)\n")
@@ -261,6 +469,36 @@ def parse_arguments():
         default="none",
         help="Automatically pause playback when a vehicle is counted (useful for inspecting unexpected counts, default: none)",
     )
+    parser.add_argument(
+        "--iou-threshold",
+        type=float,
+        default=config.IOU_THRESHOLD,
+        help=f"YOLO NMS IoU threshold for overlapping detections (default: {config.IOU_THRESHOLD})",
+    )
+    parser.add_argument(
+        "--iomin-threshold",
+        type=float,
+        default=config.IOMIN_THRESHOLD,
+        help=f"IoMin threshold for nested/duplicate sub-part box suppression (default: {config.IOMIN_THRESHOLD})",
+    )
+    parser.add_argument(
+        "--trigger-anchor",
+        type=str,
+        choices=["bottom_center", "center", "4_corners"],
+        default=config.TRIGGER_ANCHOR,
+        help=f"Trigger anchor position on bounding box for line crossing (default: {config.TRIGGER_ANCHOR})",
+    )
+    parser.add_argument(
+        "--min-crossing-threshold",
+        type=int,
+        default=config.MIN_CROSSING_THRESHOLD,
+        help=f"Minimum consecutive frames on new side to confirm crossing (default: {config.MIN_CROSSING_THRESHOLD})",
+    )
+    parser.add_argument(
+        "--start-paused",
+        action="store_true",
+        help="Start video playback immediately in PAUSED state (ideal for stepping from frame 1 in --debug mode)",
+    )
     return parser.parse_args()
 
 
@@ -313,6 +551,7 @@ def main():
     vehicle_class_ids = config.get_vehicle_class_ids(model)
     active_class_names = [model.names[i] for i in vehicle_class_ids]
     print(f"Target vehicle class IDs: {vehicle_class_ids} ({', '.join(active_class_names)})")
+    print(f"Overlap thresholds: YOLO NMS IoU={args.iou_threshold:.2f} | Nested suppression IoMin={args.iomin_threshold:.2f}")
 
     active_info = get_active_model_info()
     semantic_ver = active_info.get("active_version", "v1.0.0")
@@ -333,10 +572,25 @@ def main():
     line_pos = args.line_position
     line_y = int(height * line_pos)
     print(f"Counting line position: y={line_y} ({line_pos * 100:.1f}% frame height)")
+    # Map anchor configuration
+    anchor_map = {
+        "bottom_center": [sv.Position.BOTTOM_CENTER],
+        "center": [sv.Position.CENTER],
+        "4_corners": [
+            sv.Position.TOP_LEFT,
+            sv.Position.TOP_RIGHT,
+            sv.Position.BOTTOM_LEFT,
+            sv.Position.BOTTOM_RIGHT,
+        ],
+    }
+    chosen_anchors = anchor_map.get(args.trigger_anchor.lower(), [sv.Position.BOTTOM_CENTER])
     line_zone = sv.LineZone(
-        start=sv.Point(100, line_y),
-        end=sv.Point(width , line_y)
+        start=sv.Point(250, line_y),
+        end=sv.Point(width, line_y),
+        triggering_anchors=chosen_anchors,
+        minimum_crossing_threshold=max(1, args.min_crossing_threshold),
     )
+    print(f"Counting Line: y={line_y} ({line_pos * 100:.1f}%) | Anchor: {args.trigger_anchor} | Min threshold: {args.min_crossing_threshold} frames")
 
     # Initialize annotation tools
     box_annotator = sv.BoxAnnotator(thickness=2)
@@ -359,6 +613,7 @@ def main():
     # Track crossing events history (frame index, ID, class, direction)
     crossing_events = []
     counted_track_ids = set()
+    recent_counted_tracks = []  # Stores [{"tid": tid, "cid": cid, "bbox": bbox, "frame": frame_idx}] for ID switch tracking
 
     # Initialize custom ByteTrack config path
     custom_tracker_cfg = config.BASE_DIR / "bytetrack.yaml"
@@ -369,7 +624,7 @@ def main():
     track_class_history = {}  # {tracker_id: {class_id: count}}
 
     # Interactive Step-by-Step Debug state & file logger
-    is_paused = False
+    is_paused = args.start_paused
     debug_log_file = None
     if args.debug:
         config.LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -382,6 +637,8 @@ def main():
             f"• Video Source      : {source} (Resolution: {width}x{height})\n"
             f"• Model             : {model_name} (Version: {semantic_ver})\n"
             f"• Line Y-Position   : {line_y} px ({line_pos * 100:.1f}% frame height)\n"
+            f"• Trigger Anchor    : {args.trigger_anchor} | Min Crossing Thresh: {args.min_crossing_threshold}\n"
+            f"• Overlap Thresh    : YOLO NMS IoU={args.iou_threshold:.2f} | Nested IoMin={args.iomin_threshold:.2f}\n"
             f"• Debug Log File    : {debug_log_file}\n"
             f"• Interactive Keys  :\n"
             f"  - Press [Space]   : Tạm dừng (Pause) / Tiếp tục (Resume)\n"
@@ -416,6 +673,7 @@ def main():
                 tracker=tracker_config_arg,
                 classes=vehicle_class_ids,
                 conf=config.CONFIDENCE_THRESHOLD,
+                iou=args.iou_threshold,
                 imgsz=config.IMAGE_SIZE,
                 agnostic_nms=True,
                 verbose=False,
@@ -425,7 +683,14 @@ def main():
             detections = sv.Detections.from_ultralytics(results)
 
             # Suppress nested / duplicate sub-part boxes (e.g. motorcycle body inside rider+motorcycle)
-            detections = suppress_nested_boxes(detections, iomin_threshold=0.65)
+            # with ID Lock Inheritance
+            detections = suppress_nested_boxes(
+                detections,
+                iomin_threshold=args.iomin_threshold,
+                frame_idx=frame_idx,
+                counted_track_ids=counted_track_ids,
+                debug_log_file=debug_log_file if args.debug else None,
+            )
 
             # Smooth class prediction across track lifetime (Majority Voting)
             if detections.tracker_id is not None and len(detections) > 0:
@@ -440,8 +705,90 @@ def main():
 
             # Process vehicle tracking and line counting
             if detections.tracker_id is not None and len(detections) > 0:
+                # Update positions of currently tracked vehicles that were already counted
+                for i, tid in enumerate(detections.tracker_id):
+                    tid = int(tid)
+                    if tid in counted_track_ids:
+                        recent_counted_tracks.append({
+                            "tid": tid,
+                            "cid": int(detections.class_id[i]) if detections.class_id is not None else 0,
+                            "bbox": [float(v) for v in detections.xyxy[i]],
+                            "frame": frame_idx,
+                        })
+
+                # Resolve ID-switch successors (new track overlapping with recently counted vehicle)
+                resolve_id_switch_inheritance(
+                    detections,
+                    recent_counted_tracks,
+                    counted_track_ids,
+                    frame_idx=frame_idx,
+                    line_y=line_y,
+                    debug_log_file=debug_log_file if args.debug else None,
+                )
+
+                # Pre-resolve origins for occluded vehicles emerging while already straddling/crossing the line
+                resolve_straddle_origins(
+                    line_zone,
+                    detections,
+                    line_y,
+                    frame_idx=frame_idx,
+                    debug_log_file=debug_log_file if args.debug else None,
+                )
+
                 # 1. Trigger counting line
                 crossed_in, crossed_out = line_zone.trigger(detections)
+
+                # 2. Strict Once-Per-Track Counting Lock:
+                # When bounding boxes expand/shrink (e.g. shadow or motorcycle body jitter near the line),
+                # LineZone may oscillate and re-trigger counts for the same vehicle.
+                # Enforce that every vehicle track ID is counted AT MOST ONCE in its lifetime.
+                for i in range(len(detections)):
+                    tid = int(detections.tracker_id[i])
+                    cid = int(detections.class_id[i]) if detections.class_id is not None else None
+                    cname = model.names.get(cid, str(cid)) if cid is not None else "vehicle"
+                    is_in = bool(crossed_in[i])
+                    is_out = bool(crossed_out[i])
+
+                    if tid in counted_track_ids:
+                        # Already counted -> suppress duplicate counts and undo LineZone internal tally
+                        if is_out:
+                            line_zone._out_count_per_class[cid] -= 1
+                            crossed_out[i] = False
+                            if args.debug and debug_log_file:
+                                msg = (
+                                    f"🛡️ [DEBUG JITTER SUPPRESSED] Frame #{frame_idx} | "
+                                    f"Track #{tid} ({cname}) re-triggered OUT (+1) due to anchor oscillation across line, "
+                                    f"but was ALREADY COUNTED. Neutralized duplicate count."
+                                )
+                                write_debug_log(debug_log_file, msg, console=True)
+                        if is_in:
+                            line_zone._in_count_per_class[cid] -= 1
+                            crossed_in[i] = False
+                            if args.debug and debug_log_file:
+                                msg = (
+                                    f"🛡️ [DEBUG REVERSE IN SUPPRESSED] Frame #{frame_idx} | "
+                                    f"Track #{tid} ({cname}) re-triggered IN (+1) but was already counted. Neutralized."
+                                )
+                                write_debug_log(debug_log_file, msg, console=True)
+                    else:
+                        if is_out:
+                            counted_track_ids.add(tid)
+                            recent_counted_tracks.append({
+                                "tid": tid,
+                                "cid": cid if cid is not None else 0,
+                                "bbox": [float(v) for v in detections.xyxy[i]],
+                                "frame": frame_idx,
+                            })
+                        elif is_in:
+                            # In one-way downwards traffic, IN is a physical impossibility caused by jitter
+                            line_zone._in_count_per_class[cid] -= 1
+                            crossed_in[i] = False
+                            if args.debug and debug_log_file:
+                                msg = (
+                                    f"🛡️ [DEBUG REVERSE IN SUPPRESSED] Frame #{frame_idx} | "
+                                    f"Track #{tid} ({cname}) triggered IN (+1) on one-way downwards traffic. Neutralized."
+                                )
+                                write_debug_log(debug_log_file, msg, console=True)
 
                 # Log and track crossing events
                 for i in range(len(detections)):
@@ -450,7 +797,6 @@ def main():
                     if is_in or is_out:
                         direction = "IN" if is_in else "OUT"
                         tid = int(detections.tracker_id[i])
-                        counted_track_ids.add(tid)
                         cid = int(detections.class_id[i]) if detections.class_id is not None else -1
                         cname = model.names.get(cid, str(cid))
                         conf = float(detections.confidence[i]) if detections.confidence is not None else 0.0
@@ -513,6 +859,15 @@ def main():
             # Draw counting line and IN/OUT counters
             line_annotator.annotate(frame=annotated_frame, line_counter=line_zone)
 
+            if args.debug and debug_log_file and frame_idx % 100 == 0:
+                heartbeat_msg = (
+                    f"📊 [DEBUG HEARTBEAT] Frame #{frame_idx}"
+                    + (f"/{total_video_frames}" if total_video_frames else "")
+                    + f" | Active Tracks: {len(detections) if (detections and detections.tracker_id is not None) else 0}"
+                    + f" | Counted: OUT={line_zone.out_count}, IN={line_zone.in_count}"
+                )
+                write_debug_log(debug_log_file, heartbeat_msg, console=args.no_view)
+
             # Display window (unless running in headless mode)
             if not args.no_view:
                 # Draw high-contrast HUD overlay for frame counter
@@ -545,7 +900,15 @@ def main():
                 # Interactive playback controls (Space: Pause/Resume, D: Next Frame, Q: Quit)
                 if is_paused:
                     if args.debug:
-                        print_debug_frame_info(frame_idx, detections, model, line_y, line_zone=line_zone, debug_log_path=debug_log_file)
+                        print_debug_frame_info(
+                            frame_idx,
+                            detections,
+                            model,
+                            line_y,
+                            line_zone=line_zone,
+                            counted_ids=counted_track_ids,
+                            debug_log_path=debug_log_file,
+                        )
                     user_quit = False
                     while is_paused:
                         k = cv2.waitKey(0) & 0xFF
