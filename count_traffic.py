@@ -214,63 +214,6 @@ def resolve_straddle_origins(
                     )
 
 
-def resolve_id_switch_inheritance(
-    detections: sv.Detections,
-    recent_counted_tracks: list,
-    counted_track_ids: set,
-    frame_idx: int,
-    line_y: int,
-    debug_log_file: Path = None,
-):
-    """
-    Prevent duplicate counts when ByteTrack fragments a track after crossing the line.
-    If a new track appears near or after the counting line (y2 >= line_y - 20)
-    and spatially overlaps with a recently counted vehicle (within last 35 frames),
-    it is recognized as an ID-switch continuation of that vehicle and inherits the count lock.
-    """
-    if detections is None or detections.tracker_id is None or len(detections) == 0:
-        return
-    if not recent_counted_tracks or counted_track_ids is None:
-        return
-
-    # Prune old records (> 35 frames old)
-    while recent_counted_tracks and (frame_idx - recent_counted_tracks[0]["frame"]) > 35:
-        recent_counted_tracks.pop(0)
-
-    for i, tid in enumerate(detections.tracker_id):
-        tid = int(tid)
-        if tid in counted_track_ids or tid < 0:
-            continue
-        box = detections.xyxy[i]
-        # Only inspect vehicles near or after counting line
-        if box[3] < line_y - 20:
-            continue
-
-        x_mid = (box[0] + box[2]) / 2.0
-        for rec in reversed(recent_counted_tracks):
-            if tid == rec["tid"]:
-                continue
-            rec_box = rec["bbox"]
-            rec_x_mid = (rec_box[0] + rec_box[2]) / 2.0
-
-            # Must be in similar lane horizontally
-            if abs(x_mid - rec_x_mid) > 60:
-                continue
-
-            iou, iomin, _, _ = box_iou_and_iomin(box, rec_box)
-            if iou >= 0.30 or iomin >= 0.45:
-                counted_track_ids.add(tid)
-                if debug_log_file is not None:
-                    write_debug_log(
-                        debug_log_file,
-                        f"🔗 [DEBUG SPATIAL RE-ID] Frame #{frame_idx} | Track #{tid} matched recently counted "
-                        f"Track #{rec['tid']} (IoMin={iomin:.2f}, IoU={iou:.2f}, Δframe={frame_idx - rec['frame']}). "
-                        f"Inherited count lock to prevent duplicate count!",
-                        console=True,
-                    )
-                break
-
-
 def write_debug_log(log_path: Path | None, text: str, console: bool = True):
     """Write text to terminal and append timestamped lines to the debug log file."""
     if console:
@@ -613,7 +556,6 @@ def main():
     # Track crossing events history (frame index, ID, class, direction)
     crossing_events = []
     counted_track_ids = set()
-    recent_counted_tracks = []  # Stores [{"tid": tid, "cid": cid, "bbox": bbox, "frame": frame_idx}] for ID switch tracking
 
     # Initialize custom ByteTrack config path
     custom_tracker_cfg = config.BASE_DIR / "bytetrack.yaml"
@@ -705,27 +647,6 @@ def main():
 
             # Process vehicle tracking and line counting
             if detections.tracker_id is not None and len(detections) > 0:
-                # Update positions of currently tracked vehicles that were already counted
-                for i, tid in enumerate(detections.tracker_id):
-                    tid = int(tid)
-                    if tid in counted_track_ids:
-                        recent_counted_tracks.append({
-                            "tid": tid,
-                            "cid": int(detections.class_id[i]) if detections.class_id is not None else 0,
-                            "bbox": [float(v) for v in detections.xyxy[i]],
-                            "frame": frame_idx,
-                        })
-
-                # Resolve ID-switch successors (new track overlapping with recently counted vehicle)
-                resolve_id_switch_inheritance(
-                    detections,
-                    recent_counted_tracks,
-                    counted_track_ids,
-                    frame_idx=frame_idx,
-                    line_y=line_y,
-                    debug_log_file=debug_log_file if args.debug else None,
-                )
-
                 # Pre-resolve origins for occluded vehicles emerging while already straddling/crossing the line
                 resolve_straddle_origins(
                     line_zone,
@@ -773,12 +694,6 @@ def main():
                     else:
                         if is_out:
                             counted_track_ids.add(tid)
-                            recent_counted_tracks.append({
-                                "tid": tid,
-                                "cid": cid if cid is not None else 0,
-                                "bbox": [float(v) for v in detections.xyxy[i]],
-                                "frame": frame_idx,
-                            })
                         elif is_in:
                             # In one-way downwards traffic, IN is a physical impossibility caused by jitter
                             line_zone._in_count_per_class[cid] -= 1
