@@ -383,10 +383,34 @@ def parse_arguments():
         help="Run in headless mode without displaying the GUI window (useful for servers or batch video processing)",
     )
     parser.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help="Explicit camera/video profile name from camera_profiles.json (auto-detected from --source if omitted)",
+    )
+    parser.add_argument(
         "--line-position",
         type=float,
-        default=config.COUNTING_LINE_POSITION,
-        help=f"Vertical position of the counting line as a fraction of frame height (0.0=top, 0.5=center, 1.0=bottom, default: {config.COUNTING_LINE_POSITION})",
+        default=None,
+        help=f"Vertical position of the counting line as a fraction of frame height (0.0=top, 0.5=center, 1.0=bottom, default: profile or {config.COUNTING_LINE_POSITION})",
+    )
+    parser.add_argument(
+        "--line-start-x",
+        type=float,
+        default=None,
+        help="Horizontal start of the counting line (0.0..1.0 fraction of width, or >1.0 pixels; default: profile or 0.0)",
+    )
+    parser.add_argument(
+        "--line-end-x",
+        type=float,
+        default=None,
+        help="Horizontal end of the counting line (0.0..1.0 fraction of width, or >1.0 pixels; default: profile or 1.0)",
+    )
+    parser.add_argument(
+        "--conf",
+        type=float,
+        default=None,
+        help=f"Detection confidence threshold (default: profile or {config.CONFIDENCE_THRESHOLD})",
     )
     parser.add_argument(
         "--max-frames",
@@ -415,27 +439,27 @@ def parse_arguments():
     parser.add_argument(
         "--iou-threshold",
         type=float,
-        default=config.IOU_THRESHOLD,
-        help=f"YOLO NMS IoU threshold for overlapping detections (default: {config.IOU_THRESHOLD})",
+        default=None,
+        help=f"YOLO NMS IoU threshold for overlapping detections (default: profile or {config.IOU_THRESHOLD})",
     )
     parser.add_argument(
         "--iomin-threshold",
         type=float,
-        default=config.IOMIN_THRESHOLD,
-        help=f"IoMin threshold for nested/duplicate sub-part box suppression (default: {config.IOMIN_THRESHOLD})",
+        default=None,
+        help=f"IoMin threshold for nested/duplicate sub-part box suppression (default: profile or {config.IOMIN_THRESHOLD})",
     )
     parser.add_argument(
         "--trigger-anchor",
         type=str,
         choices=["bottom_center", "center", "4_corners"],
-        default=config.TRIGGER_ANCHOR,
-        help=f"Trigger anchor position on bounding box for line crossing (default: {config.TRIGGER_ANCHOR})",
+        default=None,
+        help=f"Trigger anchor position on bounding box for line crossing (default: profile or {config.TRIGGER_ANCHOR})",
     )
     parser.add_argument(
         "--min-crossing-threshold",
         type=int,
-        default=config.MIN_CROSSING_THRESHOLD,
-        help=f"Minimum consecutive frames on new side to confirm crossing (default: {config.MIN_CROSSING_THRESHOLD})",
+        default=None,
+        help=f"Minimum consecutive frames on new side to confirm crossing (default: profile or {config.MIN_CROSSING_THRESHOLD})",
     )
     parser.add_argument(
         "--start-paused",
@@ -449,6 +473,29 @@ def main():
     args = parse_arguments()
     source = args.source
     is_video_file = Path(source).is_file()
+
+    # Load per-source / per-endpoint profile (CLI args override profile values)
+    profile, matched_profile_name = config.load_source_profile(source, args.profile)
+    if args.line_position is None:
+        args.line_position = float(profile.get("line_position", config.COUNTING_LINE_POSITION))
+    if args.line_start_x is None:
+        args.line_start_x = float(profile.get("line_start_x", config.LINE_START_X))
+    if args.line_end_x is None:
+        args.line_end_x = float(profile.get("line_end_x", config.LINE_END_X))
+    if args.trigger_anchor is None:
+        args.trigger_anchor = str(profile.get("trigger_anchor", config.TRIGGER_ANCHOR))
+    if args.min_crossing_threshold is None:
+        args.min_crossing_threshold = int(profile.get("min_crossing_threshold", config.MIN_CROSSING_THRESHOLD))
+    if args.iou_threshold is None:
+        args.iou_threshold = float(profile.get("iou_threshold", config.IOU_THRESHOLD))
+    if args.iomin_threshold is None:
+        args.iomin_threshold = float(profile.get("iomin_threshold", config.IOMIN_THRESHOLD))
+    conf_threshold = (
+        args.conf
+        if args.conf is not None
+        else float(profile.get("confidence_threshold", config.CONFIDENCE_THRESHOLD))
+    )
+    print(f"⚙️ Camera Profile: '{matched_profile_name}' (conf={conf_threshold:.2f}, iou={args.iou_threshold:.2f}, iomin={args.iomin_threshold:.2f})")
 
     # Capture execution start timestamps
     start_time = time.time()
@@ -511,10 +558,14 @@ def main():
             model_artifact=model_artifact,
         )
 
-    # Set horizontal counting line based on configured height percentage
+    # Set horizontal counting line based on configured height percentage & horizontal span
     line_pos = args.line_position
     line_y = int(height * line_pos)
-    print(f"Counting line position: y={line_y} ({line_pos * 100:.1f}% frame height)")
+    start_x = config.resolve_x_coord(args.line_start_x, width)
+    end_x = config.resolve_x_coord(args.line_end_x, width)
+    if end_x <= start_x:
+        start_x, end_x = 0, width
+    print(f"Counting line position: y={line_y} ({line_pos * 100:.1f}% frame height), x={start_x}..{end_x}px (width={width}px)")
     # Map anchor configuration
     anchor_map = {
         "bottom_center": [sv.Position.BOTTOM_CENTER],
@@ -528,12 +579,12 @@ def main():
     }
     chosen_anchors = anchor_map.get(args.trigger_anchor.lower(), [sv.Position.BOTTOM_CENTER])
     line_zone = sv.LineZone(
-        start=sv.Point(250, line_y),
-        end=sv.Point(width, line_y),
+        start=sv.Point(start_x, line_y),
+        end=sv.Point(end_x, line_y),
         triggering_anchors=chosen_anchors,
         minimum_crossing_threshold=max(1, args.min_crossing_threshold),
     )
-    print(f"Counting Line: y={line_y} ({line_pos * 100:.1f}%) | Anchor: {args.trigger_anchor} | Min threshold: {args.min_crossing_threshold} frames")
+    print(f"Counting Line: x={start_x}..{end_x}px, y={line_y} ({line_pos * 100:.1f}%) | Anchor: {args.trigger_anchor} | Min threshold: {args.min_crossing_threshold} frames")
 
     # Initialize annotation tools
     box_annotator = sv.BoxAnnotator(thickness=2)
@@ -614,7 +665,7 @@ def main():
                 persist=True,
                 tracker=tracker_config_arg,
                 classes=vehicle_class_ids,
-                conf=config.CONFIDENCE_THRESHOLD,
+                conf=conf_threshold,
                 iou=args.iou_threshold,
                 imgsz=config.IMAGE_SIZE,
                 agnostic_nms=True,
