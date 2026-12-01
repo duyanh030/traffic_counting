@@ -179,15 +179,17 @@ def resolve_straddle_origins(
     line_zone: sv.LineZone,
     detections: sv.Detections,
     line_y: int,
+    track_prev_y2: dict,
     frame_idx: int = None,
     debug_log_file: Path = None,
 ):
     """
-    Handle occluded vehicles that emerge while already straddling or crossing the counting line.
-    Since traffic moves downwards towards the camera, any newly tracked vehicle whose tail (top edge)
-    is still before or at the counting line (y1 <= line_y) physically originated from before the line.
-    We seed its origin side as LEFT (True) so that when it finishes crossing, LineZone will correctly
-    trigger a crossing count instead of skipping it as a dead-zone ghost.
+    Handle occluded vehicles that emerge while already straddling the counting line
+    (y1 <= line_y <= y2), supporting BOTH directions in two-way traffic:
+      - Moving downwards (dy > 0): originated from ABOVE/LEFT (True).
+      - Moving upwards   (dy < 0): originated from BELOW/RIGHT (False).
+    Waits for at least 1 frame delta (dy) so upward-moving (IN) vehicles are never
+    falsely pre-seeded as originating from ABOVE.
     """
     if line_zone is None or detections is None or detections.tracker_id is None or len(detections) == 0:
         return
@@ -195,23 +197,39 @@ def resolve_straddle_origins(
         tid = int(tid)
         if tid < 0:
             continue
-        if tid not in line_zone._confirmed_crossing_side:
-            y1 = float(detections.xyxy[i][1])
-            # Tail is still before/at line -> physically originated from before line (Origin = LEFT / True)
-            if y1 <= line_y:
-                line_zone._confirmed_crossing_side[tid] = True
-                hist = line_zone.crossing_state_history[tid]
-                while len(hist) < line_zone.crossing_history_length - 1:
-                    hist.append(True)
-                if debug_log_file is not None:
-                    y2 = float(detections.xyxy[i][3])
-                    write_debug_log(
-                        debug_log_file,
-                        f"✨ [DEBUG STRADDLE ORIGIN] Frame #{frame_idx if frame_idx is not None else '?'} | "
-                        f"Track #{tid} emerged straddling line (tail y1={y1:.1f} <= line_y={line_y} <= head y2={y2:.1f}). "
-                        f"Pre-seeded origin side to LEFT (Before Line).",
-                        console=False,
-                    )
+        y1 = float(detections.xyxy[i][1])
+        y2 = float(detections.xyxy[i][3])
+        prev_y2 = track_prev_y2.get(tid)
+        track_prev_y2[tid] = y2
+
+        if prev_y2 is None or tid in line_zone._confirmed_crossing_side:
+            continue
+
+        # Only intervene when the box is genuinely straddling the counting line
+        if not (y1 <= line_y <= y2):
+            continue
+
+        dy = y2 - prev_y2
+        if abs(dy) < 0.5:
+            continue
+
+        origin_side = True if dy > 0 else False
+        line_zone._confirmed_crossing_side[tid] = origin_side
+        hist = line_zone.crossing_state_history[tid]
+        hist.clear()
+        while len(hist) < line_zone.crossing_history_length - 1:
+            hist.append(origin_side)
+
+        if debug_log_file is not None:
+            side_label = "LEFT (Above/Before Line)" if origin_side else "RIGHT (Below Line)"
+            dir_label = "DOWN/OUT" if dy > 0 else "UP/IN"
+            write_debug_log(
+                debug_log_file,
+                f"✨ [DEBUG STRADDLE ORIGIN] Frame #{frame_idx if frame_idx is not None else '?'} | "
+                f"Track #{tid} straddling ({dir_label}, dy={dy:+.1f}, y1={y1:.1f} <= line_y={line_y} <= y2={y2:.1f}). "
+                f"Pre-seeded origin side to {side_label}.",
+                console=False,
+            )
 
 
 def write_debug_log(log_path: Path | None, text: str, console: bool = True):
@@ -413,6 +431,19 @@ def parse_arguments():
         help=f"Detection confidence threshold (default: profile or {config.CONFIDENCE_THRESHOLD})",
     )
     parser.add_argument(
+        "--one-way-down",
+        dest="one_way_down",
+        action="store_true",
+        default=None,
+        help="Suppress IN crossings (for one-way downward traffic like Thailan.mp4)",
+    )
+    parser.add_argument(
+        "--two-way",
+        dest="one_way_down",
+        action="store_false",
+        help="Allow both IN and OUT crossings (for bidirectional traffic)",
+    )
+    parser.add_argument(
         "--max-frames",
         type=int,
         default=0,
@@ -495,7 +526,13 @@ def main():
         if args.conf is not None
         else float(profile.get("confidence_threshold", config.CONFIDENCE_THRESHOLD))
     )
-    print(f"⚙️ Camera Profile: '{matched_profile_name}' (conf={conf_threshold:.2f}, iou={args.iou_threshold:.2f}, iomin={args.iomin_threshold:.2f})")
+    one_way_down = (
+        args.one_way_down
+        if args.one_way_down is not None
+        else bool(profile.get("one_way_down", False))
+    )
+    mode_label = "ONE-WAY DOWN" if one_way_down else "TWO-WAY (IN+OUT)"
+    print(f"⚙️ Camera Profile: '{matched_profile_name}' [{mode_label}] (conf={conf_threshold:.2f}, iou={args.iou_threshold:.2f}, iomin={args.iomin_threshold:.2f})")
 
     # Capture execution start timestamps
     start_time = time.time()
@@ -615,6 +652,7 @@ def main():
 
     # Dictionary to maintain smoothed/majority class for each vehicle track
     track_class_history = {}  # {tracker_id: {class_id: count}}
+    track_prev_y2 = {}  # {tracker_id: previous bottom edge y2 for straddle direction}
 
     # Interactive Step-by-Step Debug state & file logger
     is_paused = args.start_paused
@@ -703,6 +741,7 @@ def main():
                     line_zone,
                     detections,
                     line_y,
+                    track_prev_y2=track_prev_y2,
                     frame_idx=frame_idx,
                     debug_log_file=debug_log_file if args.debug else None,
                 )
@@ -746,15 +785,18 @@ def main():
                         if is_out:
                             counted_track_ids.add(tid)
                         elif is_in:
-                            # In one-way downwards traffic, IN is a physical impossibility caused by jitter
-                            line_zone._in_count_per_class[cid] -= 1
-                            crossed_in[i] = False
-                            if args.debug and debug_log_file:
-                                msg = (
-                                    f"🛡️ [DEBUG REVERSE IN SUPPRESSED] Frame #{frame_idx} | "
-                                    f"Track #{tid} ({cname}) triggered IN (+1) on one-way downwards traffic. Neutralized."
-                                )
-                                write_debug_log(debug_log_file, msg, console=True)
+                            if one_way_down:
+                                # In one-way downwards traffic, IN is a physical impossibility caused by jitter
+                                line_zone._in_count_per_class[cid] -= 1
+                                crossed_in[i] = False
+                                if args.debug and debug_log_file:
+                                    msg = (
+                                        f"🛡️ [DEBUG REVERSE IN SUPPRESSED] Frame #{frame_idx} | "
+                                        f"Track #{tid} ({cname}) triggered IN (+1) on one-way downwards traffic. Neutralized."
+                                    )
+                                    write_debug_log(debug_log_file, msg, console=True)
+                            else:
+                                counted_track_ids.add(tid)
 
                 # Log and track crossing events
                 for i in range(len(detections)):

@@ -129,6 +129,7 @@ def load_source_profile(source: str, profile_name: str = None) -> tuple[dict, st
         "confidence_threshold": CONFIDENCE_THRESHOLD,
         "iou_threshold": IOU_THRESHOLD,
         "iomin_threshold": IOMIN_THRESHOLD,
+        "one_way_down": False,
     }
 
     if not CAMERA_PROFILES_PATH.is_file():
