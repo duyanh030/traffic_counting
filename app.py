@@ -752,7 +752,7 @@ def main():
 
         if not staged_models:
             st.info(
-                "✅ **No candidate models currently awaiting approval.**\n\nWhen you run `python retrain.py --epochs 30`, trained candidate models will appear here for your review and deployment."
+                "✅ **No candidate models currently awaiting approval.**\n\nWhen you run `python retrain.py --epochs 50`, trained candidate models will appear here for your review and deployment."
             )
         else:
             for cand in staged_models:

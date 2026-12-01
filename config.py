@@ -47,7 +47,7 @@ def build_rtsp_url() -> str:
 RTSP_URL = build_rtsp_url()
 
 # Target vehicle categories
-TARGET_VEHICLE_NAMES = ["car", "motorcycle", "bus", "truck"]
+TARGET_VEHICLE_NAMES = ["car", "motorcycle", "bus", "truck", "tuk-tuk"]
 # Legacy COCO fallback IDs: 2: car, 3: motorcycle, 5: bus, 7: truck
 VEHICLE_CLASSES = [2, 3, 5, 7]
 
@@ -71,8 +71,12 @@ def get_vehicle_class_ids(model) -> list:
 
 
 # Detection & Tracking parameters
+BASE_PRETRAINED_MODEL = os.getenv(
+    "BASE_PRETRAINED_MODEL",
+    str(BASE_DIR / "yolov8n.pt") if (BASE_DIR / "yolov8n.pt").is_file() else "yolov8n.pt",
+)
 LATEST_MODEL_PATH = BASE_DIR / "models" / "yolov8_traffic_latest.pt"
-DEFAULT_MODEL = str(LATEST_MODEL_PATH) if LATEST_MODEL_PATH.is_file() else "yolov8n.pt"
+DEFAULT_MODEL = str(LATEST_MODEL_PATH) if LATEST_MODEL_PATH.is_file() else BASE_PRETRAINED_MODEL
 
 # Prefer the latest deployed model if available, unless explicitly overridden with a non-default model in .env
 env_model = os.getenv("MODEL_NAME")

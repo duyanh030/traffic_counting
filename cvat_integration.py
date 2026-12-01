@@ -65,11 +65,10 @@ class CVATClient:
     ) -> Dict[str, Any]:
         """Create a new annotation task in CVAT with vehicle label categories."""
         if not labels:
+            color_palette = ["#2ECC71", "#E74C3C", "#3498DB", "#F39C12", "#9B59B6", "#1ABC9C", "#E67E22"]
             labels = [
-                {"name": "car", "color": "#2ECC71"},
-                {"name": "motorcycle", "color": "#E74C3C"},
-                {"name": "bus", "color": "#3498DB"},
-                {"name": "truck", "color": "#F39C12"},
+                {"name": name, "color": color_palette[i % len(color_palette)]}
+                for i, name in enumerate(config.TARGET_VEHICLE_NAMES)
             ]
 
         url = f"{self.base_url}/api/tasks"

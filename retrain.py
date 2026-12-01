@@ -26,8 +26,8 @@ def parse_arguments():
     parser.add_argument(
         "--epochs",
         type=int,
-        default=30,
-        help="Number of fine-tuning epochs (default: 30)",
+        default=50,
+        help="Number of training epochs from base v0 model (default: 50)",
     )
     parser.add_argument(
         "--batch",
@@ -57,7 +57,13 @@ def parse_arguments():
         "--base-model",
         type=str,
         default=None,
-        help="Starting model weights (default: models/yolov8_traffic_latest.pt or config.MODEL_NAME)",
+        help="Explicit starting model weights (default: clean pretrained v0 model yolov8n.pt)",
+    )
+    parser.add_argument(
+        "--from-latest",
+        action="store_true",
+        default=False,
+        help="Incremental fine-tuning: start from models/yolov8_traffic_latest.pt instead of clean v0 base",
     )
     parser.add_argument(
         "--min-map50",
@@ -79,16 +85,28 @@ def parse_arguments():
     return parser.parse_args()
 
 
-def get_base_model_path(custom_base: str = None) -> str:
-    """Find the best existing model to use as fine-tuning baseline."""
+def get_base_model_path(custom_base: str = None, from_latest: bool = False) -> str:
+    """
+    Determine starting weights for training.
+    Default: Clean-slate retraining from pretrained v0 base model (yolov8n.pt)
+    so label corrections & new classes never inherit stale/poisoned weights.
+    """
     if custom_base and Path(custom_base).is_file():
         return custom_base
 
-    latest_pt = config.BASE_DIR / "models" / "yolov8_traffic_latest.pt"
-    if latest_pt.is_file():
-        return str(latest_pt)
+    if from_latest:
+        latest_pt = config.LATEST_MODEL_PATH
+        if latest_pt.is_file():
+            return str(latest_pt)
 
-    return config.MODEL_NAME
+    return config.BASE_PRETRAINED_MODEL
+
+
+def get_active_production_model_path(fallback_path: str) -> str:
+    """Return the currently deployed production model for Quality Gate / Golden Test comparison."""
+    if config.LATEST_MODEL_PATH.is_file():
+        return str(config.LATEST_MODEL_PATH)
+    return fallback_path
 
 
 def get_next_version(version_json_path: Path) -> str:
@@ -175,9 +193,18 @@ def main():
 
     yaml_path = dm.generate_yaml()
 
-    # 2. SELECT BASE MODEL
-    base_model_path = get_base_model_path(args.base_model)
-    print(f"\n🧠 Base Model for Fine-Tuning : {base_model_path}")
+    # 2. SELECT TRAINING BASE MODEL (v0) & PRODUCTION EVALUATION BASELINE
+    base_model_path = get_base_model_path(args.base_model, from_latest=args.from_latest)
+    prod_baseline_path = get_active_production_model_path(fallback_path=base_model_path)
+    training_mode = (
+        "Custom Checkpoint"
+        if args.base_model
+        else "Incremental (from latest)"
+        if args.from_latest
+        else "Clean-Slate from v0 Base"
+    )
+    print(f"\n🧠 Training Base Model        : {base_model_path} [{training_mode}]")
+    print(f"📌 Production Eval Baseline   : {prod_baseline_path}")
     print(f"⚙️ Target Epochs              : {args.epochs}")
     print(f"⚡ Device                     : {'CUDA GPU' if torch.cuda.is_available() else 'CPU'}")
 
@@ -266,12 +293,12 @@ def main():
     print(f"   • Precision  : {precision:.4f}")
     print(f"   • Recall     : {recall:.4f}")
 
-    # Run Golden Test Set Regression Suite
+    # Run Golden Test Set Regression Suite (compare candidate vs current production model)
     print("\n" + "-" * 70)
-    print("🧪 Evaluating Golden Test Set (Regression Suite)...")
+    print(f"🧪 Evaluating Golden Test Set (vs Production Baseline: {Path(prod_baseline_path).name})...")
     golden_report = run_regression_test(
         candidate_model_path=best_weights_path,
-        baseline_model_path=Path(base_model_path) if Path(base_model_path).is_file() else None,
+        baseline_model_path=Path(prod_baseline_path) if Path(prod_baseline_path).is_file() else None,
         min_confidence=config.CONFIDENCE_THRESHOLD,
     )
     if golden_report["total_cases"] > 0:
@@ -328,7 +355,7 @@ def main():
         print("=" * 70)
         print(f" • Observed mAP@0.5    : {map50:.4f} < Required Threshold ({args.min_map50:.2f})")
         print(" • Action Executed     : AUTOMATED ROLLBACK")
-        print(f" • Active Model Kept   : {base_model_path}")
+        print(f" • Active Model Kept   : {prod_baseline_path}")
         print(" • Note: Candidate weights kept at:", best_weights_path)
         print("   (Use --force-deploy flag if you wish to override and deploy anyway)")
         print("=" * 70 + "\n")

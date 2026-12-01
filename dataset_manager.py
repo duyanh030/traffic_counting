@@ -29,7 +29,7 @@ def get_scenario_tag(img_path: Path, label_path: Optional[Path]) -> str:
             if not classes:
                 return "empty_background"
             if len(classes) == 1:
-                class_map = {"0": "car", "1": "motorcycle", "2": "bus", "3": "truck"}
+                class_map = {str(i): name for i, name in enumerate(config.TARGET_VEHICLE_NAMES)}
                 return f"{class_map.get(list(classes)[0], 'class_' + list(classes)[0])}_dominant"
             return "mixed_traffic"
         except Exception:
@@ -218,7 +218,9 @@ class DatasetManager:
                     if not matching_txt.is_file():
                         matching_txt = p.parent.parent / "labels" / f"{p.stem}.txt"
                     lbl_path = matching_txt if matching_txt.is_file() else None
-                    pairs_dict[p.name] = (p, lbl_path)
+                    # zip_files is sorted newest-first, so newer CVAT exports always take precedence
+                    if p.name not in pairs_dict:
+                        pairs_dict[p.name] = (p, lbl_path)
                     z_images.append(p.name)
 
             print(f" [{idx}/{len(zip_files)}] 📄 {z.name} ({z_size_kb:,} KB | Exported: {z_mtime})")
@@ -302,10 +304,7 @@ class DatasetManager:
             "train": "train/images",
             "val": "val/images" if any(self.val_img_dir.glob("*.*")) else "train/images",
             "names": {
-                0: "car",
-                1: "motorcycle",
-                2: "bus",
-                3: "truck",
+                idx: name for idx, name in enumerate(config.TARGET_VEHICLE_NAMES)
             },
         }
 
