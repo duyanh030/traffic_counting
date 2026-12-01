@@ -166,8 +166,11 @@ class CVATClient:
         return False
 
 
-def get_approved_candidates(run_dir: Path) -> List[Dict[str, Any]]:
-    """Scan run directory for candidates marked as 'approved'."""
+def get_approved_candidates(run_dir: Path, include_pushed: bool = False) -> List[Dict[str, Any]]:
+    """
+    Scan run directory for candidates marked as 'approved'.
+    By default, excludes candidates already pushed to CVAT (pushed_to_cvat=True).
+    """
     meta_dir = run_dir / "metadata"
     approved = []
     if not meta_dir.exists():
@@ -178,6 +181,8 @@ def get_approved_candidates(run_dir: Path) -> List[Dict[str, Any]]:
             with open(meta_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if data.get("status") == "approved":
+                    if not include_pushed and data.get("pushed_to_cvat"):
+                        continue
                     data["_meta_path"] = str(meta_file)
                     approved.append(data)
         except Exception:

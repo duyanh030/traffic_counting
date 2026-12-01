@@ -8,7 +8,7 @@ import config
 from ultralytics import YOLO
 from view_heatmap import generate_heatmap_for_image
 from track_loss_diagnoser import diagnose_candidate_frame
-from candidate_detector import extract_manual_frame_candidate
+from candidate_detector import extract_manual_frame_candidate, preview_manual_frame
 from model_deployer import (
     get_active_model_info,
     list_staged_models,
@@ -263,7 +263,12 @@ def main():
 
     # Count statuses
     pending_count = sum(1 for c in candidates if c.get("status", "pending") == "pending")
-    approved_count = sum(1 for c in candidates if c.get("status") == "approved")
+    approved_ready_count = sum(
+        1 for c in candidates if c.get("status") == "approved" and not c.get("pushed_to_cvat")
+    )
+    pushed_count = sum(
+        1 for c in candidates if c.get("status") == "approved" and c.get("pushed_to_cvat")
+    )
     rejected_count = sum(1 for c in candidates if c.get("status") == "rejected")
 
     # --- METRICS BANNER ---
@@ -274,7 +279,11 @@ def main():
         pending_count,
         delta=f"{pending_count/total_cand*100:.1f}%" if total_cand else None,
     )
-    col_m3.metric("Approved for CVAT", approved_count, delta=f"+{approved_count}" if approved_count else None)
+    col_m3.metric(
+        "Approved (Ready to Push)",
+        approved_ready_count,
+        delta=f"{pushed_count} pushed to CVAT" if pushed_count else (f"+{approved_ready_count}" if approved_ready_count else None),
+    )
     col_m4.metric("Rejected (False Alarm)", rejected_count)
 
     st.markdown("---")
@@ -324,8 +333,16 @@ def main():
             st.rerun()
 
     # --- MANUAL FRAME SNATCHER (USER-SELECTED FRAME INJECTION FOR CVAT) ---
-    with st.expander("📸 Trích xuất Frame thủ công để Label (Manual Frame Snatcher)", expanded=False):
-        st.write("Nhập số Frame cụ thể (từ quá trình Debug hoặc xem video) để trích xuất ảnh nguyên gốc đưa thẳng vào danh sách Candidate để gán nhãn CVAT.")
+    snatch_preview = st.session_state.get("snatch_preview")
+    snatch_msg = st.session_state.pop("snatch_msg", None)
+    with st.expander(
+        "📸 Trích xuất Frame thủ công để Label (Manual Frame Snatcher)",
+        expanded=bool(snatch_preview or snatch_msg),
+    ):
+        st.write("Nhập số Frame cụ thể để **xem trước hình ảnh** rồi quyết định chọn đưa vào Candidate (hoặc bỏ qua nếu không đúng).")
+        if snatch_msg:
+            st.success(snatch_msg)
+
         snatch_col1, snatch_col2, snatch_col3 = st.columns([3, 2, 2])
         with snatch_col1:
             default_vid = report.get("source_path", "sample_video/Thailan.mp4")
@@ -349,20 +366,67 @@ def main():
                 key="snatch_reason",
             )
         in_note = st.text_input("Ghi chú bổ sung (tùy chọn):", value="Trích xuất thủ công từ quá trình debug", key="snatch_note")
-        if st.button("📸 Trích xuất Frame này làm Candidate", type="primary", width="stretch", key="snatch_btn"):
-            ok, msg, _ = extract_manual_frame_candidate(
-                video_source=in_vid,
-                frame_idx=int(in_frame),
-                run_dir=run_dir,
-                reason=in_reason,
-                note=in_note,
-                semantic_version=run_sem_ver,
-            )
-            if ok:
-                st.success(msg)
+
+        if st.button("👁️ Xem trước Frame (Chưa lưu)", type="primary", width="stretch", key="snatch_preview_btn"):
+            ok, info, frame_rgb = preview_manual_frame(video_source=in_vid, frame_idx=int(in_frame))
+            if ok and frame_rgb is not None:
+                st.session_state["snatch_preview"] = {
+                    "video_source": in_vid,
+                    "frame_idx": int(in_frame),
+                    "info": info,
+                    "image_rgb": frame_rgb,
+                }
                 st.rerun()
             else:
-                st.error(msg)
+                st.session_state.pop("snatch_preview", None)
+                st.error(info)
+
+        if snatch_preview:
+            st.markdown("---")
+            st.markdown(f"#### 👁️ Preview: **{snatch_preview['info']}** (`{snatch_preview['video_source']}`)")
+            st.image(snatch_preview["image_rgb"], width="stretch")
+
+            act_c1, act_c2, act_c3 = st.columns(3)
+            with act_c1:
+                if st.button("✅ Chọn & Approve (Sẵn sàng Push CVAT)", type="primary", width="stretch", key="snatch_approve_btn"):
+                    ok, msg, _ = extract_manual_frame_candidate(
+                        video_source=snatch_preview["video_source"],
+                        frame_idx=snatch_preview["frame_idx"],
+                        run_dir=run_dir,
+                        reason=in_reason,
+                        note=in_note,
+                        semantic_version=run_sem_ver,
+                        initial_status="approved",
+                    )
+                    if ok:
+                        st.session_state.pop("snatch_preview", None)
+                        st.session_state["snatch_msg"] = msg
+                        st.cache_data.clear()
+                        st.rerun()
+                    else:
+                        st.error(msg)
+            with act_c2:
+                if st.button("⏸️ Lưu dạng Pending (Duyệt sau)", width="stretch", key="snatch_pending_btn"):
+                    ok, msg, _ = extract_manual_frame_candidate(
+                        video_source=snatch_preview["video_source"],
+                        frame_idx=snatch_preview["frame_idx"],
+                        run_dir=run_dir,
+                        reason=in_reason,
+                        note=in_note,
+                        semantic_version=run_sem_ver,
+                        initial_status="pending",
+                    )
+                    if ok:
+                        st.session_state.pop("snatch_preview", None)
+                        st.session_state["snatch_msg"] = msg
+                        st.cache_data.clear()
+                        st.rerun()
+                    else:
+                        st.error(msg)
+            with act_c3:
+                if st.button("❌ Bỏ qua (Không chọn Frame này)", width="stretch", key="snatch_skip_btn"):
+                    st.session_state.pop("snatch_preview", None)
+                    st.rerun()
 
     # --- MAIN CONTENT TABS ---
     tab_gallery, tab_inspector, tab_cvat, tab_deploy, tab_summary = st.tabs(
@@ -417,8 +481,13 @@ def main():
                             "approved": "green",
                             "rejected": "gray",
                         }.get(status, "blue")
+                        pushed_tag = (
+                            f" | `CVAT #{item.get('cvat_task_id')}`"
+                            if item.get("pushed_to_cvat")
+                            else ""
+                        )
                         st.markdown(
-                            f"**Frame #{frame_idx}** | `:{badge_color}[{status.upper()}]` | `{reason}`"
+                            f"**Frame #{frame_idx}** | `:{badge_color}[{status.upper()}]`{pushed_tag} | `{reason}`"
                         )
 
                         # Load preview image (annotated)
@@ -633,16 +702,37 @@ def main():
             "Push all approved high-value frames to CVAT for labeling, or export them to a local zip package."
         )
 
-        appr_list = get_approved_candidates(run_dir)
+        appr_list = get_approved_candidates(run_dir, include_pushed=False)
         num_approved = len(appr_list)
 
-        if num_approved == 0:
-            st.warning(
-                "⚠️ There are **0 candidates marked as 'approved'** in this session yet.\n\n"
-                "Please go to **Gallery View**, select the best error frames and click **✅ Approve** before pushing to CVAT!"
+        # Display last push confirmation banner across st.rerun()
+        last_push = st.session_state.pop("last_cvat_push_res", None)
+        if last_push and last_push.get("success"):
+            st.balloons()
+            boxes_info = (
+                f" with **{last_push.get('pre_annotated_boxes', 0)} boxes pre-drawn by AI!**"
+                if last_push.get("enable_pre_annotation")
+                else ""
             )
+            st.success(
+                f"🎉 **Task Created Successfully!** Task ID: `#{last_push['task_id']}` ({last_push['count']} images{boxes_info})"
+            )
+            st.markdown(f"### 👉 [Open Task #{last_push['task_id']} on CVAT]({last_push['task_url']})")
+
+        if num_approved == 0:
+            if pushed_count > 0:
+                st.info(
+                    f"✅ All **{pushed_count} approved candidate(s)** in this session have already been pushed to CVAT."
+                )
+            else:
+                st.warning(
+                    "⚠️ There are **0 candidates marked as 'approved'** in this session yet.\n\n"
+                    "Please go to **Gallery View**, select the best error frames and click **✅ Approve** before pushing to CVAT!"
+                )
         else:
             st.success(f"🎯 **{num_approved} approved candidates** are ready to be pushed to CVAT!")
+            if pushed_count > 0:
+                st.caption(f"ℹ️ ({pushed_count} previously pushed candidate(s) in this session will be skipped automatically.)")
 
         st.markdown("---")
         cvat_c1, cvat_c2 = st.columns(2)
@@ -673,14 +763,10 @@ def main():
                             enable_pre_annotation=enable_pre_annotate,
                         )
                         if res.get("success"):
-                            st.balloons()
-                            boxes_info = f" with **{res.get('pre_annotated_boxes', 0)} boxes pre-drawn by AI!**" if enable_pre_annotate else ""
-                            st.success(
-                                f"🎉 **Task Created Successfully!** Task ID: `#{res['task_id']}` ({res['count']} images{boxes_info})"
-                            )
-                            st.markdown(
-                                f"### 👉 [Open Task #{res['task_id']} on CVAT]({res['task_url']})"
-                            )
+                            res["enable_pre_annotation"] = enable_pre_annotate
+                            st.session_state["last_cvat_push_res"] = res
+                            st.cache_data.clear()
+                            st.rerun()
                         else:
                             st.error(f"Failed: {res.get('error')}")
                     except Exception as e:

@@ -664,6 +664,35 @@ class CandidateDetector:
         return report_data
 
 
+def preview_manual_frame(
+    video_source: str,
+    frame_idx: int,
+) -> Tuple[bool, str, Optional[np.ndarray]]:
+    """
+    Read a single frame from a video file into memory (RGB) for visual inspection
+    without writing anything to disk or creating a candidate.
+    """
+    video_path = Path(video_source)
+    if not video_path.is_file():
+        return False, f"Video file not found: {video_source}", None
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return False, f"Failed to open video file: {video_source}", None
+
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+    ret, frame = cap.read()
+    cap.release()
+
+    if not ret or frame is None:
+        return False, f"Unable to read Frame #{frame_idx} from video source.", None
+
+    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    info = f"Frame #{frame_idx}" + (f" / {total_frames}" if total_frames > 0 else "")
+    return True, info, frame_rgb
+
+
 def extract_manual_frame_candidate(
     video_source: str,
     frame_idx: int,
@@ -671,6 +700,7 @@ def extract_manual_frame_candidate(
     reason: str = "manual_capture",
     note: str = "",
     semantic_version: str = "v1.0.0",
+    initial_status: str = "approved",
 ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
     """
     Extract a user-selected frame index directly from a video file,
@@ -769,11 +799,12 @@ def extract_manual_frame_candidate(
         },
         "image_file": f"images/{candidate_id}.jpg",
         "preview_file": f"previews/{candidate_id}.jpg",
-        "reviewed": True,
-        "status": "approved",
+        "reviewed": initial_status != "pending",
+        "status": initial_status,
     }
 
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
 
-    return True, f"✅ Đã trích xuất thành công Frame #{frame_idx} làm Candidate (`{candidate_id}`) và tự động Approved!", metadata
+    status_label = "Approved (sẵn sàng Push CVAT)" if initial_status == "approved" else "Pending (chờ duyệt)"
+    return True, f"✅ Đã trích xuất thành công Frame #{frame_idx} (`{candidate_id}`) — Trạng thái: {status_label}!", metadata
